@@ -96,7 +96,10 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        applySafeSystemBarPadding(findViewById(R.id.main_root_scroll))
+        val root = findViewById<View>(R.id.main_root_scroll) ?: window.decorView.findViewById(android.R.id.content)
+        if (root != null) {
+            applySafeSystemBarPadding(root)
+        }
 
         sessionManager = StreamSessionManager.getInstance(this)
         bindViews()
