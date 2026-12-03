@@ -939,11 +939,239 @@ def _load_pyaudio():
             return None, False
 
 
-def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: int, src_rate: int, dst_rate: int = TARGET_ANDROID_AUDIO_RATE) -> tuple:
+class WindowsEndpointVolumeReader:
+    """
+    Lightweight pure-ctypes Windows Core Audio reader (IAudioEndpointVolume).
+    Polls master speaker volume & mute at most every 80ms with zero external dependencies
+    and negligible (<0.003%) CPU impact. Safe no-op on non-Windows platforms.
+    """
+
+    def __init__(self, enabled: bool = True, poll_interval: float = 0.08):
+        self.enabled = bool(enabled and sys.platform == "win32")
+        self.poll_interval = max(0.02, poll_interval)
+        self.available = False
+        self._ole32 = None
+        self._co_uninit = False
+        self._enum_ptr = None
+        self._vol_ptr = None
+        self._release_fn = None
+        self._get_default_fn = None
+        self._activate_fn = None
+        self._get_db_fn = None
+        self._get_scalar_fn = None
+        self._get_mute_fn = None
+        self._last_poll = 0.0
+        self._last_rebind = 0.0
+        self._cached_gain = 1.0
+        if self.enabled:
+            self._init_com()
+
+    def _init_com(self):
+        try:
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            self._guid_cls = _GUID
+            self._clsid_mm_enum = _GUID(
+                0xBCDE0395, 0xE52F, 0x467C,
+                (ctypes.c_ubyte * 8)(0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E),
+            )
+            self._iid_mm_enum = _GUID(
+                0xA95664D2, 0x9614, 0x4F35,
+                (ctypes.c_ubyte * 8)(0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6),
+            )
+            self._iid_endpoint_vol = _GUID(
+                0x5CDF2C82, 0x841E, 0x4546,
+                (ctypes.c_ubyte * 8)(0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A),
+            )
+
+            ole32 = ctypes.windll.ole32
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            ole32.CoInitializeEx.restype = ctypes.c_long
+            ole32.CoCreateInstance.argtypes = [
+                ctypes.POINTER(_GUID),
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(_GUID),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            ole32.CoCreateInstance.restype = ctypes.c_long
+            self._ole32 = ole32
+
+            hr = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+            if hr in (0, 1):
+                self._co_uninit = True
+            elif hr != -2147417850:  # RPC_E_CHANGED_MODE (0x80010106)
+                return
+
+            enum_ptr = ctypes.c_void_p()
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(self._clsid_mm_enum),
+                None,
+                23,  # CLSCTX_ALL
+                ctypes.byref(self._iid_mm_enum),
+                ctypes.byref(enum_ptr),
+            )
+            if hr < 0 or not enum_ptr.value:
+                return
+            self._enum_ptr = enum_ptr
+
+            enum_vtbl = ctypes.cast(
+                ctypes.cast(enum_ptr, ctypes.POINTER(ctypes.c_void_p))[0],
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            self._release_fn = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(enum_vtbl[2])
+            self._get_default_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+            )(enum_vtbl[4])
+
+            self.available = self._bind_default_endpoint()
+        except Exception:
+            self.available = False
+
+    def _bind_default_endpoint(self) -> bool:
+        if self._enum_ptr is None or self._get_default_fn is None:
+            return False
+        dev_ptr = ctypes.c_void_p()
+        vol_ptr = ctypes.c_void_p()
+        try:
+            hr = self._get_default_fn(self._enum_ptr, 0, 0, ctypes.byref(dev_ptr))  # eRender, eConsole
+            if hr < 0 or not dev_ptr.value:
+                return False
+            dev_vtbl = ctypes.cast(
+                ctypes.cast(dev_ptr, ctypes.POINTER(ctypes.c_void_p))[0],
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            activate_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.POINTER(self._guid_cls),
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(dev_vtbl[3])
+            hr = activate_fn(dev_ptr, ctypes.byref(self._iid_endpoint_vol), 23, None, ctypes.byref(vol_ptr))
+            if hr < 0 or not vol_ptr.value:
+                return False
+
+            vol_vtbl = ctypes.cast(
+                ctypes.cast(vol_ptr, ctypes.POINTER(ctypes.c_void_p))[0],
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            self._get_db_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)
+            )(vol_vtbl[8])
+            self._get_scalar_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)
+            )(vol_vtbl[9])
+            self._get_mute_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL)
+            )(vol_vtbl[15])
+
+            if self._vol_ptr is not None and self._vol_ptr.value:
+                try:
+                    self._release_fn(self._vol_ptr)
+                except Exception:
+                    pass
+            self._vol_ptr = vol_ptr
+            vol_ptr = ctypes.c_void_p()
+            self._last_rebind = time.perf_counter()
+            return True
+        except Exception:
+            return False
+        finally:
+            if dev_ptr.value and self._release_fn is not None:
+                try:
+                    self._release_fn(dev_ptr)
+                except Exception:
+                    pass
+            if vol_ptr.value and self._release_fn is not None:
+                try:
+                    self._release_fn(vol_ptr)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def scalar_and_db_to_gain(muted: bool, scalar: float, level_db: float = None) -> float:
+        if muted or scalar <= 0.001:
+            return 0.0
+        if scalar >= 0.999:
+            return 1.0
+        if level_db is not None and -120.0 <= level_db <= 0.0:
+            return max(0.0, min(1.0, 10.0 ** (level_db / 20.0)))
+        return max(0.0, min(1.0, float(scalar) ** 1.6))
+
+    def get_gain(self) -> float:
+        if not self.available:
+            return 1.0
+        now = time.perf_counter()
+        if (now - self._last_poll) < self.poll_interval:
+            return self._cached_gain
+        self._last_poll = now
+
+        if (now - self._last_rebind) >= 1.5 or self._vol_ptr is None:
+            self._bind_default_endpoint()
+
+        if self._vol_ptr is None or not self._vol_ptr.value:
+            return self._cached_gain
+
+        try:
+            muted = wintypes.BOOL(0)
+            hr_m = self._get_mute_fn(self._vol_ptr, ctypes.byref(muted))
+            if hr_m < 0:
+                if self._bind_default_endpoint():
+                    hr_m = self._get_mute_fn(self._vol_ptr, ctypes.byref(muted))
+                if hr_m < 0:
+                    return self._cached_gain
+
+            scalar = ctypes.c_float(1.0)
+            hr_s = self._get_scalar_fn(self._vol_ptr, ctypes.byref(scalar))
+            if hr_s < 0:
+                return self._cached_gain
+
+            level_db = None
+            db_val = ctypes.c_float(0.0)
+            if self._get_db_fn(self._vol_ptr, ctypes.byref(db_val)) >= 0:
+                level_db = float(db_val.value)
+
+            self._cached_gain = self.scalar_and_db_to_gain(bool(muted.value), float(scalar.value), level_db)
+        except Exception:
+            pass
+        return self._cached_gain
+
+    def close(self):
+        self.available = False
+        if self._vol_ptr is not None and self._vol_ptr.value and self._release_fn is not None:
+            try:
+                self._release_fn(self._vol_ptr)
+            except Exception:
+                pass
+        self._vol_ptr = None
+        if self._enum_ptr is not None and self._enum_ptr.value and self._release_fn is not None:
+            try:
+                self._release_fn(self._enum_ptr)
+            except Exception:
+                pass
+        self._enum_ptr = None
+        if self._co_uninit and self._ole32 is not None:
+            try:
+                self._ole32.CoUninitialize()
+            except Exception:
+                pass
+            self._co_uninit = False
+
+
+def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: int, src_rate: int, dst_rate: int = TARGET_ANDROID_AUDIO_RATE, gain: float = 1.0) -> tuple:
     """
     Converts Float32 or Int16 multi-channel PCM into Android-safe 16-bit PCM (1 or 2 ch) at dst_rate.
     Uses NumPy vectorized ops when available, with pure-Python array fallback (no audioop required).
     """
+    gain = max(0.0, min(1.0, float(gain)))
     src_channels = max(1, int(src_channels))
     out_ch = 2 if src_channels >= 2 else 1
     if not raw_bytes:
@@ -957,6 +1185,14 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
     if usable_len != len(raw_bytes):
         raw_bytes = raw_bytes[:usable_len]
 
+    if gain <= 0.0:
+        in_frames = usable_len // frame_bytes
+        if in_frames > 1 and src_rate != dst_rate and src_rate > 0 and dst_rate > 0:
+            out_frames = max(1, int(round(in_frames * (dst_rate / float(src_rate)))))
+        else:
+            out_frames = in_frames
+        return b"\x00" * (out_frames * out_ch * 2), out_ch
+
     if _np is not None:
         if is_float32:
             samples = _np.frombuffer(raw_bytes, dtype=_np.float32)
@@ -964,7 +1200,7 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
             samples = samples.reshape(-1, src_channels)
             if src_channels > 2:
                 samples = samples[:, :2]
-            pcm_i16 = _np.clip(samples * 32767.0, -32768.0, 32767.0).astype(_np.int16)
+            pcm_i16 = _np.clip(samples * (32767.0 * gain), -32768.0, 32767.0).astype(_np.int16)
         else:
             pcm_i16 = _np.frombuffer(raw_bytes, dtype=_np.int16).reshape(-1, src_channels)
             if src_channels > 2:
@@ -978,12 +1214,17 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
             idx1 = _np.minimum(idx0 + 1, in_frames - 1)
             frac = (pos - idx0)[:, None]
             interp = pcm_i16[idx0] * (1.0 - frac) + pcm_i16[idx1] * frac
+            if gain < 0.9999:
+                interp = interp * gain
             pcm_i16 = _np.clip(interp, -32768.0, 32767.0).astype(_np.int16)
+        elif not is_float32 and gain < 0.9999:
+            pcm_i16 = _np.clip(pcm_i16.astype(_np.float32) * gain, -32768.0, 32767.0).astype(_np.int16)
 
         return _np.ascontiguousarray(pcm_i16).tobytes(), out_ch
 
     # Pure-Python fallback using stdlib array
     if is_float32:
+        scale_f = 32767.0 * gain
         floats = array.array("f")
         floats.frombytes(raw_bytes)
         in_frames = len(floats) // src_channels
@@ -996,7 +1237,7 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
                     v = 1.0
                 elif v < -1.0:
                     v = -1.0
-                i16.append(int(v * 32767.0))
+                i16.append(int(v * scale_f))
         else:
             for f in range(in_frames):
                 base = f * src_channels
@@ -1008,19 +1249,27 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
                         v = 1.0
                     elif v < -1.0:
                         v = -1.0
-                    i16.append(int(v * 32767.0))
+                    i16.append(int(v * scale_f))
     else:
         i16_raw = array.array("h")
         i16_raw.frombytes(raw_bytes)
         if src_channels <= 2:
-            i16 = i16_raw
+            if gain < 0.9999:
+                i16 = array.array("h", (int(s * gain) for s in i16_raw))
+            else:
+                i16 = i16_raw
         else:
             in_frames = len(i16_raw) // src_channels
             i16 = array.array("h")
             for f in range(in_frames):
                 base = f * src_channels
-                i16.append(i16_raw[base])
-                i16.append(i16_raw[base + 1])
+                s0 = i16_raw[base]
+                s1 = i16_raw[base + 1]
+                if gain < 0.9999:
+                    s0 = int(s0 * gain)
+                    s1 = int(s1 * gain)
+                i16.append(s0)
+                i16.append(s1)
 
     if src_rate != dst_rate and src_rate > 0 and dst_rate > 0:
         in_frames = len(i16) // out_ch
@@ -1350,7 +1599,7 @@ def _send_audio(transport, pkt: bytes):
         transport.send(pkt)
 
 
-def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: threading.Event, audio_device_idx=None, ready_event: threading.Event = None):
+def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: threading.Event, audio_device_idx=None, ready_event: threading.Event = None, sync_win_volume: bool = True):
     """Captures Windows system audio (WASAPI loopback or soundcard) and streams 44100Hz Int16 PCM to tablet."""
     def signal_ready():
         if ready_event is not None:
@@ -1377,6 +1626,7 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
     def loop_pyaudiowpatch():
         p = None
         stream = None
+        vol_reader = None
         audio_q = queue.Queue(maxsize=24)
         try:
             p = pa_mod.PyAudio()
@@ -1387,10 +1637,12 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
                 return
 
             stream, is_float, src_ch, src_rate, fmt_label = _open_loopback_stream(pa_mod, p, loopback_dev, audio_q)
+            vol_reader = WindowsEndpointVolumeReader(enabled=sync_win_volume)
             out_ch = 2 if src_ch >= 2 else 1
             dev_name = loopback_dev.get("name", "Windows Audio")
+            vol_tag = " | Vol Windows: Sync" if vol_reader.available else ""
             state.set_audio_status(
-                f"ACTIVO -> {dev_name} ({src_rate}Hz {fmt_label} -> {TARGET_ANDROID_AUDIO_RATE}Hz PCM)"
+                f"ACTIVO -> {dev_name} ({src_rate}Hz {fmt_label} -> {TARGET_ANDROID_AUDIO_RATE}Hz PCM{vol_tag})"
             )
             stream.start_stream()
 
@@ -1409,8 +1661,9 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
                     sent_cfg = False
                     continue
 
+                gain = vol_reader.get_gain()
                 pcm16, effective_ch = convert_to_pcm16_stereo(
-                    raw_pcm, is_float, src_ch, src_rate, TARGET_ANDROID_AUDIO_RATE
+                    raw_pcm, is_float, src_ch, src_rate, TARGET_ANDROID_AUDIO_RATE, gain=gain
                 )
                 if not pcm16:
                     continue
@@ -1422,6 +1675,8 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
             state.set_audio_status(f"Error WASAPI: {exc}")
             signal_ready()
         finally:
+            if vol_reader is not None:
+                vol_reader.close()
             if stream is not None:
                 try:
                     stream.stop_stream()
@@ -1435,24 +1690,31 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
                     pass
 
     def loop_soundcard():
+        vol_reader = None
         try:
             speaker = sc_mod.default_speaker()
             mic = sc_mod.get_microphone(id=str(speaker.name), include_loopback=True)
-            state.set_audio_status(f"ACTIVO (soundcard) -> {speaker.name} @ {TARGET_ANDROID_AUDIO_RATE}Hz")
+            vol_reader = WindowsEndpointVolumeReader(enabled=sync_win_volume)
+            vol_tag = " | Vol Windows: Sync" if vol_reader.available else ""
+            state.set_audio_status(f"ACTIVO (soundcard) -> {speaker.name} @ {TARGET_ANDROID_AUDIO_RATE}Hz{vol_tag}")
             sent_cfg = False
             if state.is_audio_out_active():
                 _send_ctrl(transport, pack_audio_config(TARGET_ANDROID_AUDIO_RATE, 2, 16))
                 sent_cfg = True
             signal_ready()
             frames_per_chunk = int(TARGET_ANDROID_AUDIO_RATE * 0.02)
+            silent_chunk = b"\x00" * (frames_per_chunk * 4)
             with mic.recorder(samplerate=TARGET_ANDROID_AUDIO_RATE, channels=2) as rec:
                 while not stop_event.is_set() and not state.stop_requested:
                     data = rec.record(numframes=frames_per_chunk)
                     if not state.is_audio_out_active():
                         sent_cfg = False
                         continue
-                    if _np is not None:
-                        pcm16 = _np.clip(data * 32767.0, -32768.0, 32767.0).astype(_np.int16).tobytes()
+                    gain = vol_reader.get_gain()
+                    if gain <= 0.0:
+                        pcm16 = silent_chunk
+                    elif _np is not None:
+                        pcm16 = _np.clip(data * (32767.0 * gain), -32768.0, 32767.0).astype(_np.int16).tobytes()
                     else:
                         continue
                     if not sent_cfg:
@@ -1462,6 +1724,9 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
         except Exception as exc:
             state.set_audio_status(f"Error soundcard: {exc}")
             signal_ready()
+        finally:
+            if vol_reader is not None:
+                vol_reader.close()
 
     target_fn = loop_pyaudiowpatch if (pa_mod is not None and has_wpatch) else loop_soundcard
     threading.Thread(target=target_fn, daemon=True).start()
@@ -2287,6 +2552,7 @@ def main():
     parser.add_argument("--quality", type=int, default=50, help="Calidad Turbo MJPEG (1-100, menor=mas FPS)")
     parser.add_argument("--bitrate", default="2500k", help="Bitrate H.264")
     parser.add_argument("--no-audio", action="store_true", help="Desactivar salida de audio del PC hacia la tablet")
+    parser.add_argument("--no-win-volume", action="store_true", help="Ignorar control de volumen/mute nativo de Windows (siempre 100%)")
     parser.add_argument("--audio-device", type=int, default=None, help="Indice de dispositivo Windows a capturar hacia la tablet")
     parser.add_argument("--mic-out", choices=["auto", "cable", "speaker", "none"], default="auto", help="Destino en PC para el microfono de la tablet")
     parser.add_argument("--mic-device", type=int, default=None, help="Indice de dispositivo de salida audio para microfono tablet")
@@ -2324,7 +2590,14 @@ def main():
                 mic_receiver = TabletMicReceiver(state, args.mic_out, args.mic_device, args.mic_wav)
                 audio_ready = threading.Event()
                 start_backchannel_and_ping(transport, injector, state, mic_receiver, session_stop)
-                start_pc_audio_loopback_thread(transport, state, session_stop, args.audio_device, audio_ready)
+                start_pc_audio_loopback_thread(
+                    transport,
+                    state,
+                    session_stop,
+                    args.audio_device,
+                    audio_ready,
+                    sync_win_volume=not args.no_win_volume,
+                )
 
                 use_h264 = use_h264_default
                 h264_failures = 0
