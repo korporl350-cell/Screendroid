@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Screendroid Host (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
+Screendroid Host (Multi-Core Turbo + Bulletproof WASAPI Audio Edition) — por KorCore Sym
 Transmite el Monitor 2 (por defecto) a tablets Android 4.1/4.2 (API 16+) por cable USB.
 
 Caracteristicas clave:

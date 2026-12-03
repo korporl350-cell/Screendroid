@@ -1,7 +1,8 @@
 # Screendroid
 
 <p align="center">
-  <b>Dale una segunda vida a tu tablet Android como monitor secundario USB de ultra baja latencia, con audio bidireccional y control táctil.</b>
+  <b>Convierte tu tablet Android en un monitor secundario USB de ultra baja latencia, con audio bidireccional y control táctil.</b><br/>
+  <sub>Desarrollado por <b>KorCore Sym</b></sub>
 </p>
 
 <p align="center">
@@ -12,16 +13,17 @@
 </p>
 
 <p align="center">
-  <a href="#-tabla-de-versiones-y-compatibilidad"><b>📊 Versiones</b></a> &nbsp;&bull;&nbsp;
-  <a href="#-descargas"><b>📥 Descargas</b></a> &nbsp;&bull;&nbsp;
-  <a href="#-el-potencial-de-screendroid"><b>⚡ Potencial</b></a> &nbsp;&bull;&nbsp;
-  <a href="#-tutorial-guiado-paso-a-paso"><b>📘 Tutorial Guiado</b></a> &nbsp;&bull;&nbsp;
-  <a href="#-autor-y-licencia"><b>👤 Autor</b></a>
+  <a href="#vista-previa"><b>Vista Previa</b></a> &nbsp;&bull;&nbsp;
+  <a href="#el-potencial-de-screendroid"><b>Potencial</b></a> &nbsp;&bull;&nbsp;
+  <a href="#tabla-de-versiones-y-compatibilidad"><b>Versiones</b></a> &nbsp;&bull;&nbsp;
+  <a href="#descargas"><b>Descargas</b></a> &nbsp;&bull;&nbsp;
+  <a href="#tutorial-guiado-paso-a-paso"><b>Tutorial Guiado</b></a> &nbsp;&bull;&nbsp;
+  <a href="#empresa-creadora-y-licencia"><b>KorCore Sym</b></a>
 </p>
 
 ---
 
-## 📱 Vista Previa
+## Vista Previa
 
 ### Interfaz Android (Control y Guía Integrada)
 <p align="center">
@@ -37,38 +39,38 @@
 
 ---
 
-## ⚡ El potencial de Screendroid
+## El Potencial de Screendroid
 
-Muchas tablets antiguas quedan guardadas en un cajón porque las apps modernas dejan de ser compatibles con **Android 4.1 / 4.2**. **Screendroid** nace precisamente para romper esa barrera: está compilado de forma nativa para **API 16+** sin librerías pesadas, exprimiendo al máximo el hardware clásico mediante `SurfaceView`, decodificación por hardware y compresión paralela por cable USB.
+Muchas tablets antiguas quedan guardadas en un cajón porque las aplicaciones modernas dejan de ser compatibles con **Android 4.1 / 4.2**. **Screendroid** nace precisamente para romper esa barrera: está compilado de forma nativa para **API 16+** sin librerías pesadas, exprimiendo al máximo el hardware clásico mediante `SurfaceView`, decodificación por hardware y compresión paralela por cable USB.
 
 En lugar de depender del Wi-Fi (que añade latencia y cortes), transmite directamente por el cable USB logrando **entre 30 y 60 FPS estables** con respuesta inmediata:
 
 - **Segundo monitor extendido real**: Arrastra ventanas, chats, documentación, líneas de tiempo o monitores de rendimiento desde Windows, Linux o macOS hacia tu tablet.
-- **Pipeline de video Turbo en 3 etapas**: El host para PC (`usb_display_host.py`) separa la **captura**, la **codificación multi-hilo** (`PyTurboJPEG` SIMD / `OpenCV` / `Pillow` o `H.264` con `ffmpeg`) y el **envío USB**, evitando cuellos de botella.
+- **Pipeline de video Turbo en 3 etapas**: El host para PC ([`usb_display_host.py`](app/src/main/assets/pc_host/usb_display_host.py)) separa la **captura**, la **codificación multi-hilo** (`PyTurboJPEG` SIMD / `OpenCV` / `Pillow` o `H.264` con `ffmpeg`) y el **envío USB**, evitando cuellos de botella.
 - **Ajuste inteligente sin bandas negras**: Detecta automáticamente la resolución nativa de tu tablet y adapta la proporción del monitor secundario en Windows, dibujando además el **puntero real del mouse** con precisión.
 - **Audio bidireccional por el mismo cable USB**:
   - **PC ➔ Tablet**: Escucha el audio del sistema de tu PC en los altavoces o auriculares de la tablet usando captura **WASAPI Loopback** con remuestreo automático a **44.1 kHz** compatible con Android clásico.
   - **Tablet ➔ PC**: Usa el micrófono integrado de la tablet como entrada de audio en tu computador (compatible con **VB-Cable** para Discord, Zoom, OBS, etc.).
 - **Pantalla táctil interactiva (Retrocanal)**: Toca, arrastra, haz clic derecho (toque con 2 dedos) o desplázate verticalmente (deslizar 2 dedos) directamente desde la tablet para controlar tu PC.
-- **Orientación adaptada a tu cable**: Elige en ajustes o mantén la orientación **Horizontal normal**, **Horizontal invertida (180°)** —ideal si el puerto USB queda a la izquierda— o **Automática por sensor**.
+- **Orientación adaptada a tu cable**: Elige en ajustes entre **Horizontal invertida (180°)** —activada por defecto, ideal si el cable USB entra por la izquierda—, **Horizontal normal** o **Automática por sensor**.
 
 ---
 
-## 📊 Tabla de Versiones y Compatibilidad
+## Tabla de Versiones y Compatibilidad
 
 ### Historial de Versiones
 
-| Versión | Estado | Fecha | Android Mínimo | Novedades Principales | Descarga |
+| Versión | Estado | Fecha | Android Mínimo | Novedades Principales | Archivo |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **v1.0** | 🟢 Estable | Diciembre 2026 | Android 4.1 (API 16) | Lanzamiento inicial bajo marca **Screendroid**: Video Turbo Multi-Hilo (MJPEG / H.264), audio bidireccional WASAPI + micrófono, cursor en pantalla secundaria, control táctil y giro 180° (`Reverse Landscape`). | [⬇️ Release v1.0](https://github.com/KoreCoreSym/Screendroid/releases/latest) |
+| **v1.0** | Estable | Diciembre 2026 | Android 4.1 (API 16) | Lanzamiento oficial **Screendroid** por **KorCore Sym**: Video Turbo Multi-Hilo (MJPEG / H.264), audio bidireccional WASAPI + micrófono, cursor en pantalla secundaria, control táctil y giro 180° (`Reverse Landscape`). | [Descargar APK](https://github.com/korporl350-cell/Screendroid/raw/main/releases/Screendroid-v1.0.apk) |
 
 ### Matriz de Modos de Conexión y Códecs
 
 | Método de Transporte | Velocidad / Latencia | Requisitos en Tablet | Ideal para... |
 | :--- | :--- | :--- | :--- |
-| **ADB Forward (`--mode adb`)** | ⚡ Muy alta / Ultra baja | Activar *Depuración USB* | **Uso diario en Windows / Linux / macOS** (especialmente tablets Android 4.1/4.2). |
-| **USB Tethering / RNDIS (`--mode tcp` / `udp`)** | 🚀 Muy alta | Activar *Anclaje USB* en Ajustes | Evitar drivers ADB o aprovechar red directa por cable. |
-| **USB AOA (`--mode aoa`)** | 🔌 Directo por bus USB | Ninguno en tablet (auto-apertura) | Conexión plug-and-play si tu equipo tiene `libusb` / `pyusb`. |
+| **ADB Forward (`--mode adb`)** | Muy alta / Ultra baja | Activar *Depuración USB* | **Uso diario en Windows / Linux / macOS** (especialmente tablets Android 4.1/4.2). |
+| **USB Tethering / RNDIS (`--mode tcp` / `udp`)** | Muy alta | Activar *Anclaje USB* en Ajustes | Evitar drivers ADB o aprovechar red directa por cable. |
+| **USB AOA (`--mode aoa`)** | Directo por bus USB | Ninguno en tablet (auto-apertura) | Conexión plug-and-play si tu equipo tiene `libusb` / `pyusb`. |
 
 | Códec de Video | Ventaja Principal | Cuándo elegirlo |
 | :--- | :--- | :--- |
@@ -77,28 +79,30 @@ En lugar de depender del Wi-Fi (que añade latencia y cortes), transmite directa
 
 ---
 
-## 📥 Descargas
+## Descargas
 
-Obtén todo lo necesario directamente desde el repositorio oficial:
+Todos los archivos necesarios están alojados directamente en este repositorio para descarga inmediata sin enlaces rotos:
 
 | Recurso | Descripción | Enlace Directo |
 | :--- | :--- | :--- |
-| 📱 **Aplicación Android (.APK)** | Instalador universal compatible desde Android 4.1 hasta Android 16. | **[Descargar Último APK](https://github.com/KoreCoreSym/Screendroid/releases/latest)** |
-| 💻 **Script Host PC (`.py`)** | Servidor transmisor de video, cursor, audio y tacto en Python. | **[Descargar `usb_display_host.py`](https://github.com/KoreCoreSym/Screendroid/blob/main/app/src/main/assets/pc_host/usb_display_host.py)** |
-| 📂 **Código Fuente Completo** | Proyecto Android (Gradle + Kotlin) y script Python bajo licencia GPLv3. | **[Ver Repositorio](https://github.com/KoreCoreSym/Screendroid)** |
+| **Aplicación Android (`Screendroid-v1.0.apk`)** | Instalador APK compatible desde Android 4.1 hasta Android 16. | **[Descargar APK (Directo)](https://github.com/korporl350-cell/Screendroid/raw/main/releases/Screendroid-v1.0.apk)** · [Ver archivo](releases/Screendroid-v1.0.apk) |
+| **Script Host PC (`usb_display_host.py`)** | Servidor transmisor de video, cursor, audio y tacto en Python. | **[Descargar `.py` (Directo)](https://github.com/korporl350-cell/Screendroid/raw/main/app/src/main/assets/pc_host/usb_display_host.py)** · [Ver código](app/src/main/assets/pc_host/usb_display_host.py) |
+| **Código Fuente Android (`app/`)** | Proyecto completo en Kotlin + Gradle listo para Android Studio. | **[Explorar Código Fuente](app)** |
+| **Repositorio y Releases** | Código fuente completo y lanzamientos en GitHub. | **[Ir a `korporl350-cell/Screendroid`](https://github.com/korporl350-cell/Screendroid)** · [Ver `releases/`](releases) |
 
-> 💡 **Tip**: La app incluye el script `usb_display_host.py` integrado en su interior. Si no quieres descargarlo aparte, abre **Screendroid ➔ Guía y Script PC ➔ Exportar / Compartir `.py`**.
+> **Tip**: También puedes extraer el script directamente desde dentro de la app entrando a **Screendroid ➔ Guía y Script PC ➔ Exportar / Compartir `.py`**.
 
 ---
 
-## 📘 Tutorial Guiado Paso a Paso
+## Tutorial Guiado Paso a Paso
 
 Sigue esta guía en orden para dejar **Screendroid** funcionando en menos de 5 minutos.
 
 ### Paso 1: Prepara tu Computador (Host)
 
-1. Asegúrate de tener **Python 3.8 o superior** instalado (en Windows, marca *"Add Python to PATH"* durante la instalación).
-2. Instala las dependencias necesarias ejecutando esta línea en tu terminal o PowerShell:
+1. Descarga e instala **[Python 3.8 o superior](https://www.python.org/downloads/)** (en Windows, marca *"Add Python to PATH"* durante la instalación).
+2. Instala **[Android SDK Platform Tools (ADB)](https://developer.android.com/tools/releases/platform-tools)** si aún no tienes el comando `adb` en tu sistema.
+3. Instala las librerías de Python ejecutando esta línea en tu terminal o PowerShell:
    ```bash
    pip install mss pillow pynput pyaudiowpatch PyTurboJPEG
    ```
@@ -108,38 +112,38 @@ Sigue esta guía en orden para dejar **Screendroid** funcionando en menos de 5 m
    > - `pynput`: Recibe tus toques desde la tablet y mueve/hace clic con el cursor en el PC.
    > - `pyaudiowpatch`: Captura el sonido de Windows (WASAPI Loopback) para enviarlo por USB a la tablet.
 
-3. *(Solo si aún no tienes un segundo monitor físico conectado)* Crea un **Monitor 2 Virtual**:
-   - **Windows 10 / 11**: Instala el driver gratuito **Virtual Display Driver (VDD / IddSampleDriver)**, luego pulsa `Win + P` y selecciona **Extender**.
+4. *(Solo si aún no tienes un segundo monitor físico conectado)* Crea un **Monitor 2 Virtual**:
+   - **Windows 10 / 11**: Descarga e instala el **[Virtual Display Driver (VDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)** (o ejecútalo con `winget install --id=VirtualDrivers.Virtual-Display-Driver -e`), luego pulsa `Win + P` y selecciona **Extender**.
    - **Linux (X11)**: Añade una salida virtual con `xrandr` (`--right-of`).
    - **macOS**: Usa **BetterDisplay** o **DeskPad** para crear una pantalla virtual extendida.
 
-4. *(Opcional — Usar la tablet como micrófono en Discord/Zoom/OBS)*:
-   Instala **[VB-Audio Virtual Cable](https://vb-audio.com/Cable/)**. El script detectará automáticamente `CABLE Input` y enviará la voz capturada desde la tablet directo hacia ese micrófono virtual. *(Si prefieres escucharlo en tus altavoces, añade `--mic-out speaker`)*.
+5. *(Opcional — Usar la tablet como micrófono en Discord/Zoom/OBS)*:
+   Descarga e instala **[VB-Audio Virtual Cable](https://vb-audio.com/Cable/)**. El script detectará automáticamente `CABLE Input` y enviará el audio capturado desde la tablet directo hacia ese micrófono virtual. *(Si prefieres escucharlo en tus altavoces, añade `--mic-out speaker`)*.
 
 ---
 
-### Paso 2: Prepara e Instala Screendroid en tu Tablet
+### Paso 2: Instala y Configura Screendroid en tu Tablet
 
-1. Descarga e instala el **APK de Screendroid** en tu tablet (habilita *"Orígenes desconocidos"* si es la primera vez).
+1. Descarga **[Screendroid-v1.0.apk](https://github.com/korporl350-cell/Screendroid/raw/main/releases/Screendroid-v1.0.apk)** e instálalo en tu tablet (habilita *"Orígenes desconocidos"* si es la primera vez).
 2. En tu tablet, ve a **Ajustes ➔ Acerca de la tablet** y pulsa 7 veces sobre **Número de compilación** para activar las **Opciones de desarrollador**.
 3. Entra a **Opciones de desarrollador** y activa **Depuración USB**.
-4. Abre **Screendroid** en la tablet y revisa tus preferencias iniciales:
-   - **Orientación de pantalla**: Si el cable USB queda hacia la **izquierda**, selecciona **Horizontal invertida** para ver la imagen derecha; si queda a la derecha, usa **Horizontal normal**.
+4. Abre **Screendroid** y verifica tus ajustes iniciales:
+   - **Orientación de pantalla**: Por defecto viene en **Horizontal invertida** (cable USB a la izquierda). Si tu cable entra por la derecha, cambia a **Horizontal normal**.
    - **Modo de ajuste**: **Ajustar** conserva todo el escritorio visible sin recortes; **Llenar** ocupa el 100% de la pantalla.
-   - **Audio / Micrófono / Control táctil**: Activa o desactiva cada función según lo que necesites.
+   - **Audio / Micrófono / Control táctil**: Activa o desactiva cada función según necesites.
 
 ---
 
 ### Paso 3: Conecta el Cable USB e Inicia la Transmisión
 
-1. Conecta la tablet al PC con un buen cable USB de datos.
-2. Verifica que tengas **ADB** disponible en tu PC (incluido en *Android Platform Tools*) y ejecuta:
+1. Conecta la tablet al PC con un cable USB de datos.
+2. Descarga **[`usb_display_host.py`](https://github.com/korporl350-cell/Screendroid/raw/main/app/src/main/assets/pc_host/usb_display_host.py)** y ejecuta en tu terminal:
    ```bash
    python usb_display_host.py --mode adb
    ```
-   *(El propio script configurará el túnel `adb forward tcp:27183 tcp:27183` automáticamente)*.
-3. Si tu tablet muestra un aviso *"¿Permitir depuración USB?"*, marca **"Permitir siempre desde este equipo"** y pulsa **Aceptar**.
-4. ¡Listo! La app abrirá automáticamente el modo monitor a pantalla completa y verás el **Monitor 2** en tu tablet con el puntero visible.
+   *(El script configura automáticamente `adb forward tcp:27183 tcp:27183` al iniciarse).*
+3. Si tu tablet muestra el aviso *"¿Permitir depuración USB?"*, marca **"Permitir siempre desde este equipo"** y pulsa **Aceptar**.
+4. La pantalla de la tablet abrirá automáticamente el modo monitor mostrando tu **Monitor 2** con el cursor visible.
 
 #### Comandos útiles adicionales
 ```bash
@@ -163,8 +167,6 @@ python usb_display_host.py --mode tcp --host 192.168.42.129
 
 ### Paso 4: Controles en Vivo (PC y Tablet)
 
-Mientras estás transmitiendo, puedes controlar todo sin reiniciar el programa:
-
 #### Atajos de teclado en la consola del PC
 | Tecla | Acción en vivo |
 | :---: | :--- |
@@ -181,12 +183,12 @@ Mientras estás transmitiendo, puedes controlar todo sin reiniciar el programa:
 
 ---
 
-## ❓ Solución de Problemas Frecuentes
+## Solución de Problemas Frecuentes
 
 <details>
 <summary><b>Solo veo mi pantalla principal o aparecen bandas negras arriba/abajo</b></summary>
 
-- Pulsa `Win + P` en Windows y asegúrate de haber elegido **Extender** (no *Duplicar*). Si no tienes un segundo monitor conectado, instala el *Virtual Display Driver (VDD)* descrito en el Paso 1.
+- Pulsa `Win + P` en Windows y asegúrate de haber elegido **Extender** (no *Duplicar*). Si no tienes un segundo monitor conectado, instala el **[Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)** descrito en el Paso 1.
 - Por defecto el script intenta igualar la resolución de tu Monitor 2 a la de la tablet para eliminar bandas negras. Si tu monitor no acepta la resolución exacta, cambia en la tablet a **Escala: Llenar** o pasa `--target-res 1280x800` al script.
 </details>
 
@@ -208,7 +210,9 @@ Mientras estás transmitiendo, puedes controlar todo sin reiniciar el programa:
 
 ---
 
-## 👤 Autor y Licencia
+## Empresa Creadora y Licencia
 
-- **Autor**: Desarrollado por **KoreCore Sym**
-- **Licencia**: Distribuido bajo la licencia libre **GNU General Public License v3.0 (GPLv3)**. Consulta el archivo [`LICENSE`](LICENSE) para conocer todos los detalles: eres libre de usar, estudiar, compartir y mejorar este software, siempre manteniendo las mismas libertades en cualquier obra derivada.
+- **Aplicación**: **Screendroid**
+- **Empresa Creadora**: **KorCore Sym**
+- **Repositorio Oficial**: **[https://github.com/korporl350-cell/Screendroid](https://github.com/korporl350-cell/Screendroid)**
+- **Licencia**: Distribuido bajo la licencia libre **[GNU General Public License v3.0 (GPLv3)](LICENSE)**. Eres libre de usar, estudiar, compartir y mejorar este software, siempre manteniendo las mismas libertades y el código abierto en cualquier obra derivada.
