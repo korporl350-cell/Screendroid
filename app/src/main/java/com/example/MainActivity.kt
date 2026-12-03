@@ -176,7 +176,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         cbUdpEnabled = findViewById(R.id.cb_udp_enabled)
         cbAutoOpenMonitor = findViewById(R.id.cb_auto_open_monitor)
 
-        tvApiBadge.text = "Android ${Build.VERSION.RELEASE} · API ${Build.VERSION.SDK_INT}"
+        tvApiBadge.text = "v${BuildConfig.VERSION_NAME} · Android ${Build.VERSION.RELEASE} · API ${Build.VERSION.SDK_INT}"
     }
 
     private fun populateSettingsToViews() {

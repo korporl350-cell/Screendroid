@@ -108,18 +108,22 @@ class UsbAudioCapturer(
         val thread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             val buffer = ByteArray(chunkBytes)
-            while (running.get()) {
-                try {
-                    val read = createdRecord.read(buffer, 0, buffer.size)
-                    if (read > 0) {
-                        onPcmCaptured(buffer.copyOf(read))
-                    } else if (read < 0) {
-                        Log.w(TAG, "AudioRecord read error code: $read")
+            try {
+                while (running.get()) {
+                    try {
+                        val read = createdRecord.read(buffer, 0, buffer.size)
+                        if (read > 0) {
+                            onPcmCaptured(buffer.copyOf(read))
+                        } else if (read < 0) {
+                            Log.w(TAG, "AudioRecord read error code: $read")
+                            break
+                        }
+                    } catch (_: Exception) {
                         break
                     }
-                } catch (_: Exception) {
-                    break
                 }
+            } finally {
+                running.set(false)
             }
         }, "UsbMicCapturer")
         recordThread = thread

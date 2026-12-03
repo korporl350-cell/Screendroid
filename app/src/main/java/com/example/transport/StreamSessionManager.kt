@@ -26,6 +26,8 @@ import com.example.model.ScaleMode
 import com.example.model.TransportType
 import com.example.protocol.DisplayProtocol
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Application-wide coordinator bridging USB transports, video decoders, telemetry,
@@ -96,8 +98,8 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     )
 
     // Telemetry counters
-    private var framesInWindow = 0
-    private var bytesInWindow = 0L
+    private val framesInWindow = AtomicInteger(0)
+    private val bytesInWindow = AtomicLong(0L)
     private var windowStartMs = System.currentTimeMillis()
     private var lastLatencyMs = 0
 
@@ -303,6 +305,10 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                 stage = ConnectionStage.LISTENING,
                 transport = TransportType.NONE,
                 codec = CodecType.NONE,
+                videoWidth = 0,
+                videoHeight = 0,
+                fps = 0,
+                bitrateKbps = 0,
                 audioSampleRate = 0,
                 audioChannels = 0,
                 micStreaming = false,
@@ -328,7 +334,7 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     }
 
     override fun onPacketReceived(packet: DisplayProtocol.Packet, transport: TransportType) {
-        bytesInWindow += (DisplayProtocol.HEADER_SIZE + packet.length)
+        bytesInWindow.addAndGet((DisplayProtocol.HEADER_SIZE + packet.length).toLong())
         val nowMs = System.currentTimeMillis()
         val nowLo16 = (nowMs and 0xFFFF).toInt()
         val rawDelta = (nowLo16 - packet.timestampLo16) and 0xFFFF
@@ -449,6 +455,8 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                     stage = ConnectionStage.LISTENING,
                     transport = TransportType.NONE,
                     codec = CodecType.NONE,
+                    videoWidth = 0,
+                    videoHeight = 0,
                     fps = 0,
                     bitrateKbps = 0,
                     audioSampleRate = 0,
@@ -494,13 +502,13 @@ class StreamSessionManager private constructor(private val appContext: Context) 
 
             val decoder: VideoDecoder = when (codec) {
                 CodecType.H264 -> H264HardwareDecoder(
-                    onFrameRendered = { framesInWindow++ },
+                    onFrameRendered = { framesInWindow.incrementAndGet() },
                     onError = { err ->
                         updateStatus(status.copy(errorMessage = err))
                     }
                 )
                 CodecType.MJPEG, CodecType.NONE -> MjpegSurfaceDecoder(
-                    onFrameRendered = { framesInWindow++ },
+                    onFrameRendered = { framesInWindow.incrementAndGet() },
                     framePool = videoFramePool
                 ).apply {
                     setScaleMode(settings.scaleMode)
@@ -527,10 +535,10 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     private fun refreshNetworkAndStats() {
         val now = System.currentTimeMillis()
         val elapsedMs = (now - windowStartMs).coerceAtLeast(1L)
-        val fps = ((framesInWindow * 1000L) / elapsedMs).toInt()
-        val kbps = (((bytesInWindow * 8L) / elapsedMs)).toInt()
-        framesInWindow = 0
-        bytesInWindow = 0L
+        val frameCount = framesInWindow.getAndSet(0)
+        val byteCount = bytesInWindow.getAndSet(0L)
+        val fps = ((frameCount * 1000L) / elapsedMs).toInt()
+        val kbps = (((byteCount * 8L) / elapsedMs)).toInt()
         windowStartMs = now
 
         val ifaces = UsbNetworkHelper.findActiveIpv4Interfaces()

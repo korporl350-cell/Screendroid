@@ -26,7 +26,7 @@ class PcGuideActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_pc_guide)
-        applySafeSystemBarPadding(findViewById(R.id.pc_guide_root))
+        findViewById<View>(R.id.pc_guide_root)?.let { applySafeSystemBarPadding(it) }
 
         btnTabWindows = findViewById(R.id.btn_tab_windows)
         btnTabLinux = findViewById(R.id.btn_tab_linux)

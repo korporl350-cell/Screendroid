@@ -55,4 +55,10 @@
     <string name="tab_linux">Linux</string>
     <string name="tab_macos">macOS</string>
     <string name="script_header">Script acompañante (usb_display_host.py)</string>
+
+    <string name="section_about">Acerca de y Licencia</string>
+    <string name="about_version">Screendroid v1.1</string>
+    <string name="about_author">Autor / Empresa: KorCore Sym</string>
+    <string name="about_license">Licencia: GNU General Public License v3.0 (GPLv3)</string>
+    <string name="about_repo">Repositorio: https://github.com/korporl350-cell/Screendroid</string>
 </resources>

@@ -222,8 +222,10 @@ class TransportController(
                 readLoop(input, transport)
             } catch (_: Exception) {
             } finally {
-                closeTcpClientInternal()
-                callbacks.onClientDisconnected(transport, "Sesión TCP finalizada")
+                val wasActive = closeTcpClientIfMatches(client)
+                if (wasActive) {
+                    callbacks.onClientDisconnected(transport, "Sesión TCP finalizada")
+                }
             }
         }, "UsbTcpReader")
         readerThread.start()
@@ -306,10 +308,29 @@ class TransportController(
         }
     }
 
-    private fun closeTcpClientInternal() {
-        val sock = activeTcpSocket
-        activeTcpSocket = null
+    private fun closeTcpClientIfMatches(expected: Socket): Boolean {
+        val matched: Boolean
         synchronized(this) {
+            matched = activeTcpSocket === expected
+            if (matched) {
+                activeTcpSocket = null
+                if (aoaDescriptor == null) {
+                    activeOutputStream = null
+                }
+            }
+        }
+        try {
+            expected.close()
+        } catch (_: Exception) {
+        }
+        return matched
+    }
+
+    private fun closeTcpClientInternal() {
+        val sock: Socket?
+        synchronized(this) {
+            sock = activeTcpSocket
+            activeTcpSocket = null
             if (aoaDescriptor == null) {
                 activeOutputStream = null
             }

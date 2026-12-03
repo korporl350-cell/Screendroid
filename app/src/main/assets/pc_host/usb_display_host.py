@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-Screendroid Host (Multi-Core Turbo + Bulletproof WASAPI Audio Edition) — por KorCore Sym
+Screendroid Host v1.1 (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
+Autor    : KorCore Sym
+Licencia : GNU General Public License v3.0 (GPLv3)
+Repo     : https://github.com/korporl350-cell/Screendroid
+
 Transmite el Monitor 2 (por defecto) a tablets Android 4.1/4.2 (API 16+) por cable USB.
 
 Caracteristicas clave:
@@ -1235,6 +1239,29 @@ def build_fast_jpeg_backend():
     return ("pillow", None, None, turbo_note)
 
 
+def create_mss(mss_mod):
+    """Creates an MSS capture instance without triggering mss 10+ deprecation warnings."""
+    cls = getattr(mss_mod, "MSS", None)
+    return cls() if cls is not None else mss_mod.mss()
+
+
+def print_startup_banner():
+    banner = r"""
+  _  __          ____                  ____
+ | |/ /___  _ __/ ___|___  _ __ ___   / ___| _   _ _ __ ___
+ | ' // _ \| '__| |   / _ \| '__/ _ \ \___ \| | | | '_ ` _ \
+ | . \ (_) | |  | |__| (_) | | |  __/  ___) | |_| | | | | | |
+ |_|\_\___/|_|   \____\___/|_|  \___| |____/ \__, |_| |_| |_|
+                                             |___/
+======================================================================
+  SCREENDROID HOST v1.1  |  Autor: KorCore Sym
+  Licencia : GNU General Public License v3.0 (GPLv3)
+  Repo     : https://github.com/korporl350-cell/Screendroid
+======================================================================
+"""
+    print(banner)
+
+
 def resolve_active_monitor(sct, requested_idx: int) -> tuple:
     monitors = sct.monitors[1:]
     if not monitors:
@@ -1324,66 +1351,72 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
 
     def capture_loop():
         saved_win_mode = None
+        sct = None
         seq = 0
         try:
-            with mss.mss() as sct:
-                if audio_ready_event is not None:
-                    audio_ready_event.wait(timeout=1.2)
-                else:
-                    time.sleep(0.25)
-                tablet_w, tablet_h, _ = state.consume_tablet_size()
-                active_idx, monitor_rect, monitors = resolve_active_monitor(sct, state.get_index())
+            sct = create_mss(mss)
+            if audio_ready_event is not None:
+                audio_ready_event.wait(timeout=1.2)
+            else:
+                time.sleep(0.25)
+            tablet_w, tablet_h, _ = state.consume_tablet_size()
+            active_idx, monitor_rect, monitors = resolve_active_monitor(sct, state.get_index())
 
-                if match_res:
-                    saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h)
+            if match_res:
+                saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h)
+                if saved_win_mode:
+                    sct.close()
+                    sct = create_mss(mss)
+                    active_idx, monitor_rect, monitors = resolve_active_monitor(sct, active_idx)
+
+            injector.update_rect(monitor_rect)
+            target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
+            print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
+            print(f"-> Pipeline Video: {backend_name.upper()} x{num_workers} hilos | calidad={quality} | objetivo={fps} FPS")
+            if turbo_note and backend_name != "turbojpeg":
+                print("   (Nota: PyTurboJPEG no encontro turbojpeg.dll en Windows; usando Pillow multi-hilo)")
+            transport.send(pack_config(2, target_w, target_h, fps))
+
+            while not state.stop_requested and not raw_mailbox.closed:
+                t0 = time.perf_counter()
+
+                new_tw, new_th, tab_updated = state.consume_tablet_size()
+                desired = state.get_index()
+                if desired != active_idx or tab_updated:
+                    tablet_w, tablet_h = new_tw, new_th
                     if saved_win_mode:
-                        sct.close()
-                        sct = mss.mss()
-                        active_idx, monitor_rect, monitors = resolve_active_monitor(sct, active_idx)
-
-                injector.update_rect(monitor_rect)
-                target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
-                print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
-                print(f"-> Pipeline Video: {backend_name.upper()} x{num_workers} hilos | calidad={quality} | objetivo={fps} FPS")
-                if turbo_note and backend_name != "turbojpeg":
-                    print("   (Nota: PyTurboJPEG no encontro turbojpeg.dll en Windows; usando Pillow multi-hilo)")
-                transport.send(pack_config(2, target_w, target_h, fps))
-
-                while not state.stop_requested and not raw_mailbox.closed:
-                    t0 = time.perf_counter()
-
-                    new_tw, new_th, tab_updated = state.consume_tablet_size()
-                    desired = state.get_index()
-                    if desired != active_idx or tab_updated:
-                        tablet_w, tablet_h = new_tw, new_th
+                        restore_windows_monitor_resolution(saved_win_mode)
+                        saved_win_mode = None
+                    sct.close()
+                    sct = create_mss(mss)
+                    active_idx, monitor_rect, monitors = resolve_active_monitor(sct, desired)
+                    if match_res:
+                        saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h)
                         if saved_win_mode:
-                            restore_windows_monitor_resolution(saved_win_mode)
-                            saved_win_mode = None
-                        sct.close()
-                        sct = mss.mss()
-                        active_idx, monitor_rect, monitors = resolve_active_monitor(sct, desired)
-                        if match_res:
-                            saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h)
-                            if saved_win_mode:
-                                sct.close()
-                                sct = mss.mss()
-                                active_idx, monitor_rect, monitors = resolve_active_monitor(sct, active_idx)
-                        injector.update_rect(monitor_rect)
-                        target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
-                        print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
-                        transport.send(pack_config(2, target_w, target_h, fps))
+                            sct.close()
+                            sct = create_mss(mss)
+                            active_idx, monitor_rect, monitors = resolve_active_monitor(sct, active_idx)
+                    injector.update_rect(monitor_rect)
+                    target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
+                    print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
+                    transport.send(pack_config(2, target_w, target_h, fps))
 
-                    shot = sct.grab(monitor_rect)
-                    cursor = get_cursor_in_monitor(monitor_rect)
-                    seq += 1
-                    raw_mailbox.put((seq, shot.bgra, shot.size, monitor_rect["width"], monitor_rect["height"], target_w, target_h, active_idx, cursor))
+                shot = sct.grab(monitor_rect)
+                cursor = get_cursor_in_monitor(monitor_rect)
+                seq += 1
+                raw_mailbox.put((seq, shot.bgra, shot.size, monitor_rect["width"], monitor_rect["height"], target_w, target_h, active_idx, cursor))
 
-                    dt = time.perf_counter() - t0
-                    if dt < interval:
-                        time.sleep(interval - dt)
+                dt = time.perf_counter() - t0
+                if dt < interval:
+                    time.sleep(interval - dt)
         except Exception as exc:
             capture_err[0] = exc
         finally:
+            if sct is not None:
+                try:
+                    sct.close()
+                except Exception:
+                    pass
             raw_mailbox.close()
             pkt_mailbox.close()
             restore_windows_monitor_resolution(saved_win_mode)
@@ -1499,119 +1532,144 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
     import mss
 
     saved_win_mode = None
+    sct = None
+    proc = None
     try:
-        with mss.mss() as sct:
-            time.sleep(0.25)
-            tablet_w, tablet_h, _ = state.consume_tablet_size()
-            active_idx, monitor_rect, monitors = resolve_active_monitor(sct, state.get_index())
+        sct = create_mss(mss)
+        time.sleep(0.25)
+        tablet_w, tablet_h, _ = state.consume_tablet_size()
+        active_idx, monitor_rect, monitors = resolve_active_monitor(sct, state.get_index())
 
-            if match_res:
-                saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h)
-                if saved_win_mode:
-                    sct.close()
-                    sct = mss.mss()
-                    active_idx, monitor_rect, monitors = resolve_active_monitor(sct, active_idx)
+        if match_res:
+            saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h)
+            if saved_win_mode:
+                sct.close()
+                sct = create_mss(mss)
+                active_idx, monitor_rect, monitors = resolve_active_monitor(sct, active_idx)
 
-            injector.update_rect(monitor_rect)
-            target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
-            print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
-            transport.send(pack_config(1, target_w, target_h, fps))
+        sct.close()
+        sct = None
 
-            cmd = [
-                "ffmpeg", "-loglevel", "error",
-                "-f", "rawvideo", "-pix_fmt", "bgr0",
-                "-s", f"{monitor_rect['width']}x{monitor_rect['height']}",
-                "-r", str(fps), "-i", "pipe:0",
-                "-vf", f"scale={target_w}:{target_h}:flags=fast_bilinear",
-                "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0",
-                "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-tune", "zerolatency",
-                "-bf", "0", "-threads", "4",
-                "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate,
-                "-g", str(fps * 2),
-                "-f", "h264", "pipe:1"
-            ]
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            feed_box = LatestFrameMailbox()
+        injector.update_rect(monitor_rect)
+        target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
+        print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
+        transport.send(pack_config(1, target_w, target_h, fps))
 
-            def grab_frames():
-                interval = 1.0 / max(1, fps)
-                with mss.mss() as sct_feed:
-                    while proc.poll() is None and not state.stop_requested and not feed_box.closed:
-                        _, _, tab_changed = state.consume_tablet_size()
-                        if state.get_index() != active_idx or tab_changed:
-                            break
-                        t0 = time.perf_counter()
-                        shot = sct_feed.grab(monitor_rect)
-                        cursor = get_cursor_in_monitor(monitor_rect)
-                        frame_bytes = shot.bgra
-                        if cursor is not None:
-                            buf_arr = frame_bytes if isinstance(frame_bytes, bytearray) else bytearray(frame_bytes)
-                            scale = 2 if monitor_rect["width"] >= 1600 else 1
-                            paint_cursor_on_bgra(buf_arr, monitor_rect["width"], monitor_rect["height"], cursor[0], cursor[1], cursor[2], scale)
-                            frame_bytes = buf_arr
-                        feed_box.put(frame_bytes)
-                        dt = time.perf_counter() - t0
-                        if dt < interval:
-                            time.sleep(interval - dt)
-                feed_box.close()
+        cmd = [
+            "ffmpeg", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgr0",
+            "-s", f"{monitor_rect['width']}x{monitor_rect['height']}",
+            "-r", str(fps), "-i", "pipe:0",
+            "-vf", f"scale={target_w}:{target_h}:flags=fast_bilinear",
+            "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0",
+            "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-bf", "0", "-threads", "4",
+            "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate,
+            "-g", str(fps * 2),
+            "-f", "h264", "pipe:1"
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        feed_box = LatestFrameMailbox()
 
-            def write_pipe():
-                while proc.poll() is None and not state.stop_requested:
-                    frame_bytes = feed_box.take(timeout=0.1)
-                    if frame_bytes is None:
-                        if feed_box.closed:
-                            break
-                        continue
-                    try:
-                        proc.stdin.write(frame_bytes)
-                        proc.stdin.flush()
-                    except Exception:
+        def grab_frames():
+            interval = 1.0 / max(1, fps)
+            sct_feed = create_mss(mss)
+            try:
+                while proc.poll() is None and not state.stop_requested and not feed_box.closed:
+                    _, _, tab_changed = state.consume_tablet_size()
+                    if state.get_index() != active_idx or tab_changed:
                         break
+                    t0 = time.perf_counter()
+                    shot = sct_feed.grab(monitor_rect)
+                    cursor = get_cursor_in_monitor(monitor_rect)
+                    frame_bytes = shot.bgra
+                    if cursor is not None:
+                        buf_arr = frame_bytes if isinstance(frame_bytes, bytearray) else bytearray(frame_bytes)
+                        scale = 2 if monitor_rect["width"] >= 1600 else 1
+                        paint_cursor_on_bgra(buf_arr, monitor_rect["width"], monitor_rect["height"], cursor[0], cursor[1], cursor[2], scale)
+                        frame_bytes = buf_arr
+                    feed_box.put(frame_bytes)
+                    dt = time.perf_counter() - t0
+                    if dt < interval:
+                        time.sleep(interval - dt)
+            finally:
                 try:
-                    proc.terminate()
+                    sct_feed.close()
                 except Exception:
                     pass
+                feed_box.close()
 
-            threading.Thread(target=grab_frames, daemon=True).start()
-            threading.Thread(target=write_pipe, daemon=True).start()
-
-            buf = bytearray()
-            start_code = b"\x00\x00\x00\x01"
-            frames = 0
-            total_bytes = 0
-            t_stat = time.perf_counter()
+        def write_pipe():
             while proc.poll() is None and not state.stop_requested:
-                chunk = proc.stdout.read(16384)
-                if not chunk:
+                frame_bytes = feed_box.take(timeout=0.1)
+                if frame_bytes is None:
+                    if feed_box.closed:
+                        break
+                    continue
+                try:
+                    proc.stdin.write(frame_bytes)
+                    proc.stdin.flush()
+                except Exception:
                     break
-                buf.extend(chunk)
-                while True:
-                    first = buf.find(start_code)
-                    if first < 0:
-                        break
-                    second = buf.find(start_code, first + 4)
-                    if second < 0:
-                        break
-                    nal = bytes(buf[first:second])
-                    del buf[:second]
-                    nal_type = nal[4] & 0x1F if len(nal) > 4 else 0
-                    flags = FLAG_CODEC_CONFIG if nal_type in (7, 8) else (FLAG_KEYFRAME if nal_type == 5 else 0)
-                    pkt = pack_packet(TYPE_H264_NAL, flags, nal)
-                    transport.send(pkt)
-                    total_bytes += len(pkt)
-                    if nal_type in (1, 5):
-                        frames += 1
-                        now = time.perf_counter()
-                        if now - t_stat >= 2.0:
-                            real_fps = frames / (now - t_stat)
-                            mbps = (total_bytes * 8) / ((now - t_stat) * 1_000_000)
-                            print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps   ", end="")
-                            sys.stdout.flush()
-                            frames = 0
-                            total_bytes = 0
-                            t_stat = now
-            feed_box.close()
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+        threading.Thread(target=grab_frames, daemon=True).start()
+        threading.Thread(target=write_pipe, daemon=True).start()
+
+        buf = bytearray()
+        start_code = b"\x00\x00\x00\x01"
+        frames = 0
+        total_bytes = 0
+        t_stat = time.perf_counter()
+        while proc.poll() is None and not state.stop_requested:
+            chunk = proc.stdout.read(16384)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                first = buf.find(start_code)
+                if first < 0:
+                    break
+                second = buf.find(start_code, first + 4)
+                if second < 0:
+                    break
+                nal = bytes(buf[first:second])
+                del buf[:second]
+                nal_type = nal[4] & 0x1F if len(nal) > 4 else 0
+                flags = FLAG_CODEC_CONFIG if nal_type in (7, 8) else (FLAG_KEYFRAME if nal_type == 5 else 0)
+                pkt = pack_packet(TYPE_H264_NAL, flags, nal)
+                transport.send(pkt)
+                total_bytes += len(pkt)
+                if nal_type in (1, 5):
+                    frames += 1
+                    now = time.perf_counter()
+                    if now - t_stat >= 2.0:
+                        real_fps = frames / (now - t_stat)
+                        mbps = (total_bytes * 8) / ((now - t_stat) * 1_000_000)
+                        print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps   ", end="")
+                        sys.stdout.flush()
+                        frames = 0
+                        total_bytes = 0
+                        t_stat = now
+        feed_box.close()
     finally:
+        if sct is not None:
+            try:
+                sct.close()
+            except Exception:
+                pass
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         restore_windows_monitor_resolution(saved_win_mode)
 
 
@@ -1658,6 +1716,8 @@ def main():
         list_audio_devices()
         return
 
+    print_startup_banner()
+
     max_w, max_h = parse_resolution(args.target_res)
     use_h264 = (args.codec == "h264") or (args.codec == "auto" and shutil.which("ffmpeg") is not None)
     match_res = not args.no_match_res
@@ -1665,7 +1725,7 @@ def main():
     state = MonitorState(args.monitor, local_audio_enabled=not args.no_audio)
     start_live_key_listener(state)
 
-    print("-> Screendroid Host listo. Esperando tablet por cable USB...")
+    print("-> Screendroid Host v1.1 listo. Esperando tablet por cable USB...")
 
     while not state.stop_requested:
         transport = None
