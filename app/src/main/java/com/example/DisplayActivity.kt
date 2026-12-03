@@ -1,0 +1,436 @@
+package com.example
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.graphics.PixelFormat
+import android.media.AudioManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import com.example.model.CodecType
+import com.example.model.ConnectionStage
+import com.example.model.ConnectionStatus
+import com.example.model.ScaleMode
+import com.example.protocol.DisplayProtocol
+import com.example.transport.StreamSessionManager
+
+class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager.Listener {
+
+    private lateinit var sessionManager: StreamSessionManager
+    private lateinit var displayRoot: FrameLayout
+    private lateinit var videoSurface: SurfaceView
+    private lateinit var panelStandby: LinearLayout
+    private lateinit var btnOsdToggle: Button
+    private lateinit var panelOsd: ScrollView
+    private lateinit var tvOsdTelemetry: TextView
+    private lateinit var btnOsdAudio: Button
+    private lateinit var btnOsdMic: Button
+    private lateinit var btnOsdTouch: Button
+    private lateinit var btnOsdScale: Button
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var lastVideoWidth = 0
+    private var lastVideoHeight = 0
+    private var lastScaleMode = ScaleMode.FIT
+    private var lastCodec = CodecType.NONE
+    private var lastSurfaceFormat = PixelFormat.UNKNOWN
+    private var lastTwoFingerY = 0f
+
+    private val autoHideOsdRunnable = Runnable {
+        panelOsd.visibility = View.GONE
+        btnOsdToggle.visibility = View.VISIBLE
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
+        sessionManager = StreamSessionManager.getInstance(this)
+        val settings = sessionManager.getSettings()
+
+        if (settings.lockLandscape) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+        }
+        if (settings.keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
+        setContentView(R.layout.activity_display)
+        bindViews()
+        wireSurfaceTouch()
+        wireOsdControls()
+        applyImmersiveMode()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyImmersiveMode()
+        sessionManager.startListening()
+        sessionManager.checkExistingAccessories()
+        sessionManager.addListener(this)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(autoHideOsdRunnable)
+        sessionManager.removeListener(this)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyImmersiveMode()
+        }
+    }
+
+    private fun bindViews() {
+        displayRoot = findViewById(R.id.display_root)
+        videoSurface = findViewById(R.id.video_surface)
+        panelStandby = findViewById(R.id.panel_standby)
+        btnOsdToggle = findViewById(R.id.btn_osd_toggle)
+        panelOsd = findViewById(R.id.panel_osd)
+        tvOsdTelemetry = findViewById(R.id.tv_osd_telemetry)
+        btnOsdAudio = findViewById(R.id.btn_osd_toggle_audio)
+        btnOsdMic = findViewById(R.id.btn_osd_toggle_mic)
+        btnOsdTouch = findViewById(R.id.btn_osd_toggle_touch)
+        btnOsdScale = findViewById(R.id.btn_osd_toggle_scale)
+
+        videoSurface.holder.addCallback(this)
+        displayRoot.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (displayRoot.width > 0 && displayRoot.height > 0) {
+                sessionManager.setTabletScreenSize(displayRoot.width, displayRoot.height)
+            }
+            updateSurfaceLayoutSize()
+        }
+    }
+
+    private var suppressTouchUntilLift = false
+
+    private fun wireSurfaceTouch() {
+        videoSurface.setOnTouchListener { v, event ->
+            if (!sessionManager.getSettings().touchEnabled) return@setOnTouchListener false
+            val w = v.width.coerceAtLeast(1).toFloat()
+            val h = v.height.coerceAtLeast(1).toFloat()
+
+            val (xNorm, yNorm) = normalizeTouch(event.x, event.y, w, h)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    suppressTouchUntilLift = false
+                    sessionManager.sendTouchEvent(
+                        DisplayProtocol.TOUCH_DOWN,
+                        event.getPointerId(0),
+                        xNorm,
+                        yNorm
+                    )
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (event.pointerCount == 2) {
+                        suppressTouchUntilLift = true
+                        lastTwoFingerY = (event.getY(0) + event.getY(1)) * 0.5f
+                        sessionManager.sendTouchEvent(
+                            DisplayProtocol.TOUCH_UP,
+                            event.getPointerId(0),
+                            xNorm,
+                            yNorm
+                        )
+                        sessionManager.sendTouchEvent(
+                            DisplayProtocol.TOUCH_RIGHT_CLICK,
+                            event.getPointerId(1),
+                            xNorm,
+                            yNorm
+                        )
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (event.pointerCount >= 2) {
+                        val avgY = (event.getY(0) + event.getY(1)) * 0.5f
+                        val dy = (avgY - lastTwoFingerY).toInt()
+                        if (kotlin.math.abs(dy) >= 12) {
+                            lastTwoFingerY = avgY
+                            sessionManager.sendTouchEvent(
+                                DisplayProtocol.TOUCH_SCROLL,
+                                0,
+                                xNorm,
+                                yNorm,
+                                extra = dy
+                            )
+                        }
+                    } else if (!suppressTouchUntilLift) {
+                        sessionManager.sendTouchEvent(
+                            DisplayProtocol.TOUCH_MOVE,
+                            event.getPointerId(0),
+                            xNorm,
+                            yNorm
+                        )
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!suppressTouchUntilLift) {
+                        sessionManager.sendTouchEvent(
+                            DisplayProtocol.TOUCH_UP,
+                            event.getPointerId(0),
+                            xNorm,
+                            yNorm
+                        )
+                    }
+                    suppressTouchUntilLift = false
+                }
+            }
+            true
+        }
+    }
+
+    private fun normalizeTouch(x: Float, y: Float, viewW: Float, viewH: Float): Pair<Float, Float> {
+        return Pair((x / viewW).coerceIn(0f, 1f), (y / viewH).coerceIn(0f, 1f))
+    }
+
+    private fun wireOsdControls() {
+        updateOsdButtons()
+
+        btnOsdToggle.setOnClickListener {
+            btnOsdToggle.visibility = View.GONE
+            panelOsd.visibility = View.VISIBLE
+            resetOsdAutoHide()
+        }
+
+        findViewById<Button>(R.id.btn_osd_close).setOnClickListener {
+            handler.removeCallbacks(autoHideOsdRunnable)
+            panelOsd.visibility = View.GONE
+            btnOsdToggle.visibility = View.VISIBLE
+        }
+
+        btnOsdAudio.setOnClickListener {
+            val s = sessionManager.getSettings()
+            sessionManager.updateSettings(s.copy(audioOutputEnabled = !s.audioOutputEnabled))
+            updateOsdButtons()
+            resetOsdAutoHide()
+        }
+
+        btnOsdMic.setOnClickListener {
+            val s = sessionManager.getSettings()
+            val wantMic = !s.micCaptureEnabled
+            if (wantMic && !sessionManager.hasMicPermission() && Build.VERSION.SDK_INT >= 23) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+            } else {
+                sessionManager.updateSettings(s.copy(micCaptureEnabled = wantMic))
+                updateOsdButtons()
+            }
+            resetOsdAutoHide()
+        }
+
+        btnOsdTouch.setOnClickListener {
+            val s = sessionManager.getSettings()
+            sessionManager.updateSettings(s.copy(touchEnabled = !s.touchEnabled))
+            updateOsdButtons()
+            resetOsdAutoHide()
+        }
+
+        btnOsdScale.setOnClickListener {
+            val s = sessionManager.getSettings()
+            val next = if (s.scaleMode == ScaleMode.FIT) ScaleMode.FILL else ScaleMode.FIT
+            sessionManager.updateSettings(s.copy(scaleMode = next))
+            updateOsdButtons()
+            updateSurfaceLayoutSize()
+            resetOsdAutoHide()
+        }
+
+        findViewById<Button>(R.id.btn_osd_settings).setOnClickListener {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                putExtra(MainActivity.EXTRA_STAY_IN_SETTINGS, true)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(intent)
+        }
+
+        findViewById<Button>(R.id.btn_osd_disconnect).setOnClickListener {
+            sessionManager.disconnectActiveStream()
+            val intent = Intent(this, MainActivity::class.java).apply {
+                putExtra(MainActivity.EXTRA_STAY_IN_SETTINGS, true)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(intent)
+            finish()
+        }
+    }
+
+    private fun updateOsdButtons() {
+        val s = sessionManager.getSettings()
+        btnOsdAudio.text = if (s.audioOutputEnabled) "Audio PC: ON" else "Audio PC: OFF"
+        btnOsdMic.text = if (s.micCaptureEnabled) "Micrófono: ON" else "Micrófono: OFF"
+        btnOsdTouch.text = if (s.touchEnabled) "Control táctil: ON" else "Control táctil: OFF"
+        btnOsdScale.text = if (s.scaleMode == ScaleMode.FIT) "Escala: Ajustar" else "Escala: Llenar"
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RECORD_AUDIO) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            sessionManager.onMicPermissionResult(granted)
+            updateOsdButtons()
+            if (!granted) {
+                Toast.makeText(this, "Permiso de micrófono denegado", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun resetOsdAutoHide() {
+        handler.removeCallbacks(autoHideOsdRunnable)
+        handler.postDelayed(autoHideOsdRunnable, 5000L)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyImmersiveMode() {
+        var flags = View.SYSTEM_UI_FLAG_LOW_PROFILE or
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+        if (Build.VERSION.SDK_INT >= 19) {
+            flags = flags or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        }
+        window.decorView.systemUiVisibility = flags
+    }
+
+    private fun updateSurfaceLayoutSize() {
+        val rootW = displayRoot.width
+        val rootH = displayRoot.height
+        if (rootW <= 0 || rootH <= 0) return
+
+        val settings = sessionManager.getSettings()
+        val status = sessionManager.getStatus()
+
+        if (status.videoWidth <= 0 || status.videoHeight <= 0) {
+            val lp = videoSurface.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
+                lp.height != FrameLayout.LayoutParams.MATCH_PARENT
+            ) {
+                lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+                lp.height = FrameLayout.LayoutParams.MATCH_PARENT
+                lp.gravity = Gravity.CENTER
+                videoSurface.layoutParams = lp
+            }
+            return
+        }
+
+        val desiredFormat = if (status.codec == CodecType.MJPEG) {
+            PixelFormat.RGB_565
+        } else {
+            PixelFormat.OPAQUE
+        }
+        if (desiredFormat != lastSurfaceFormat) {
+            lastSurfaceFormat = desiredFormat
+            videoSurface.holder.setFormat(desiredFormat)
+        }
+
+        // Match backing buffer to stream resolution so SurfaceFlinger scales on GPU with 0% CPU cost
+        videoSurface.holder.setFixedSize(status.videoWidth, status.videoHeight)
+
+        val videoAspect = status.videoWidth.toFloat() / status.videoHeight.toFloat()
+        val rootAspect = rootW.toFloat() / rootH.toFloat()
+        val targetW: Int
+        val targetH: Int
+        if (settings.scaleMode == ScaleMode.FILL) {
+            // Proportional cover: fills 100% of screen with zero stretching
+            if (videoAspect > rootAspect) {
+                targetH = rootH
+                targetW = (rootH * videoAspect).toInt().coerceAtLeast(1)
+            } else {
+                targetW = rootW
+                targetH = (rootW / videoAspect).toInt().coerceAtLeast(1)
+            }
+        } else {
+            // Proportional fit: shows entire desktop with zero cropping
+            if (videoAspect > rootAspect) {
+                targetW = rootW
+                targetH = (rootW / videoAspect).toInt().coerceAtLeast(1)
+            } else {
+                targetH = rootH
+                targetW = (rootH * videoAspect).toInt().coerceAtLeast(1)
+            }
+        }
+
+        val lp = videoSurface.layoutParams as FrameLayout.LayoutParams
+        if (lp.width != targetW || lp.height != targetH) {
+            lp.width = targetW
+            lp.height = targetH
+            lp.gravity = Gravity.CENTER
+            videoSurface.layoutParams = lp
+        }
+    }
+
+    // --- SurfaceHolder.Callback ---
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        sessionManager.attachSurface(holder)
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        sessionManager.attachSurface(holder)
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        sessionManager.detachSurface(holder)
+    }
+
+    // --- StreamSessionManager.Listener ---
+
+    override fun onStatusChanged(status: ConnectionStatus) {
+        val streamingActive = status.stage == ConnectionStage.STREAMING ||
+            status.codec != CodecType.NONE
+        panelStandby.visibility = if (streamingActive) View.GONE else View.VISIBLE
+
+        val scaleMode = sessionManager.getSettings().scaleMode
+        if (status.videoWidth != lastVideoWidth ||
+            status.videoHeight != lastVideoHeight ||
+            scaleMode != lastScaleMode ||
+            status.codec != lastCodec
+        ) {
+            lastVideoWidth = status.videoWidth
+            lastVideoHeight = status.videoHeight
+            lastScaleMode = scaleMode
+            lastCodec = status.codec
+            updateSurfaceLayoutSize()
+        }
+
+        val res = if (status.videoWidth > 0) "${status.videoWidth}x${status.videoHeight}" else "--"
+        val audioOut = if (status.audioSampleRate > 0) "${status.audioSampleRate / 1000}kHz" else "OFF"
+        val micState = if (status.micStreaming) "ON (${status.micSampleRate / 1000}kHz)" else "OFF"
+        tvOsdTelemetry.text = "Transporte: ${status.transport.label}\n" +
+            "Códec: ${status.codec.label}\n" +
+            "Resolución: $res\n" +
+            "FPS: ${status.fps} · Latencia: ${status.latencyMs} ms\n" +
+            "Bitrate: ${status.bitrateKbps} kbps\n" +
+            "Audio PC: $audioOut · Mic: $micState"
+        updateOsdButtons()
+    }
+
+    override fun onStreamActivated() {
+        panelStandby.visibility = View.GONE
+    }
+
+    override fun onStreamClosed() {
+        panelStandby.visibility = View.VISIBLE
+    }
+
+    companion object {
+        private const val REQ_RECORD_AUDIO = 402
+    }
+}

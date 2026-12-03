@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_canvas">#FF0B0F14</color>
+    <color name="bg_surface">#FF131A24</color>
+    <color name="bg_surface_elevated">#FF1A2332</color>
+    <color name="bg_code">#FF080B10</color>
+    <color name="border_subtle">#FF233044</color>
+
+    <color name="accent_cyan">#FF00E5FF</color>
+    <color name="accent_cyan_pressed">#FF00B8D4</color>
+    <color name="accent_cyan_dim">#FF0F2633</color>
+
+    <color name="status_green">#FF10B981</color>
+    <color name="status_amber">#FFF59E0B</color>
+    <color name="status_red">#FFEF4444</color>
+
+    <color name="text_primary">#FFF1F5F9</color>
+    <color name="text_secondary">#FF94A3B8</color>
+    <color name="text_muted">#FF64748B</color>
+    <color name="text_on_accent">#FF061018</color>
+</resources>

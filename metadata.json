@@ -1,0 +1,6 @@
+{
+  "name": "USB Display",
+  "description": "Low-latency USB secondary monitor receiver for Android 4.1/4.2 (API 16+) tablets supporting AOA, ADB forward, USB RNDIS, H.264 MediaCodec, MJPEG, and touch forwarding.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

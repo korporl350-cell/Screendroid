@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <usb-accessory
+        manufacturer="USBDisplay"
+        model="SecondaryMonitor"
+        version="1.0" />
+    <usb-accessory
+        manufacturer="Android"
+        model="USBDisplay" />
+</resources>

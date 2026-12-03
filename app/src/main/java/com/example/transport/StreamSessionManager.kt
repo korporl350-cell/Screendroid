@@ -1,0 +1,603 @@
+package com.example.transport
+
+import android.Manifest
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.usb.UsbAccessory
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.SurfaceHolder
+import com.example.audio.UsbAudioCapturer
+import com.example.audio.UsbAudioPlayer
+import com.example.decoder.H264HardwareDecoder
+import com.example.decoder.MjpegSurfaceDecoder
+import com.example.decoder.VideoDecoder
+import com.example.model.CodecPreference
+import com.example.model.CodecType
+import com.example.model.ConnectionStage
+import com.example.model.ConnectionStatus
+import com.example.model.DisplayPreferences
+import com.example.model.DisplaySettings
+import com.example.model.ScaleMode
+import com.example.model.TransportType
+import com.example.protocol.DisplayProtocol
+import java.util.concurrent.CopyOnWriteArraySet
+
+/**
+ * Application-wide coordinator bridging USB transports, video decoders, telemetry,
+ * and Activities without dropping the stream across Activity transitions.
+ */
+class StreamSessionManager private constructor(private val appContext: Context) :
+    TransportController.Callbacks {
+
+    interface Listener {
+        fun onStatusChanged(status: ConnectionStatus)
+        fun onStreamActivated()
+        fun onStreamClosed()
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val preferences = DisplayPreferences(appContext)
+    private val listeners = CopyOnWriteArraySet<Listener>()
+    private val videoFramePool = DisplayProtocol.FrameBufferPool()
+    private val transportController = TransportController(this, videoFramePool)
+
+    private var settings: DisplaySettings = preferences.load()
+    private var status: ConnectionStatus = ConnectionStatus()
+
+    private val decoderLock = Any()
+    private var activeDecoder: VideoDecoder? = null
+    private var attachedHolder: SurfaceHolder? = null
+    private var activeCodec: CodecType = CodecType.NONE
+    private var streamWidth: Int = 1280
+    private var streamHeight: Int = 720
+    private var tabletWidth: Int = run {
+        val dm = appContext.resources.displayMetrics
+        val w = dm.widthPixels.coerceAtLeast(800)
+        val h = dm.heightPixels.coerceAtLeast(480)
+        if (settings.lockLandscape) maxOf(w, h) else w
+    }
+    private var tabletHeight: Int = run {
+        val dm = appContext.resources.displayMetrics
+        val w = dm.widthPixels.coerceAtLeast(800)
+        val h = dm.heightPixels.coerceAtLeast(480)
+        if (settings.lockLandscape) minOf(w, h) else h
+    }
+    private var streamStartNs: Long = 0L
+
+    private val audioPlayer = UsbAudioPlayer()
+    private val audioCapturer = UsbAudioCapturer(
+        onConfigReady = { sampleRate, channels ->
+            transportController.sendPacket(
+                DisplayProtocol.buildMicConfigPacket(sampleRate, channels, 16)
+            )
+            updateStatus(
+                status.copy(
+                    micStreaming = true,
+                    micSampleRate = sampleRate,
+                    errorMessage = null
+                )
+            )
+        },
+        onPcmCaptured = { pcm ->
+            val ts = (System.currentTimeMillis() and 0xFFFF).toInt()
+            transportController.sendPacket(
+                DisplayProtocol.buildMicPcmPacket(pcm, ts),
+                droppableIfBusy = true
+            )
+        },
+        onError = { err ->
+            updateStatus(status.copy(micStreaming = false, errorMessage = err))
+        }
+    )
+
+    // Telemetry counters
+    private var framesInWindow = 0
+    private var bytesInWindow = 0L
+    private var windowStartMs = System.currentTimeMillis()
+    private var lastLatencyMs = 0
+
+    private val statsRefreshRunnable = object : Runnable {
+        override fun run() {
+            refreshNetworkAndStats()
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    fun addListener(listener: Listener) {
+        listeners.add(listener)
+        listener.onStatusChanged(status)
+    }
+
+    fun removeListener(listener: Listener) {
+        listeners.remove(listener)
+    }
+
+    fun getSettings(): DisplaySettings = settings
+
+    fun getStatus(): ConnectionStatus = status
+
+    fun updateSettings(newSettings: DisplaySettings) {
+        val restartNeeded = newSettings.port != settings.port ||
+            newSettings.udpEnabled != settings.udpEnabled
+        val audioChanged = newSettings.audioOutputEnabled != settings.audioOutputEnabled ||
+            newSettings.micCaptureEnabled != settings.micCaptureEnabled
+
+        settings = newSettings
+        preferences.save(newSettings)
+
+        synchronized(decoderLock) {
+            activeDecoder?.setScaleMode(newSettings.scaleMode)
+        }
+        if (!newSettings.audioOutputEnabled) {
+            audioPlayer.stop()
+            updateStatus(status.copy(audioSampleRate = 0, audioChannels = 0))
+        }
+        syncMicCaptureState()
+        if (audioChanged) {
+            sendAudioControl()
+        }
+        if (restartNeeded) {
+            startListening()
+        }
+    }
+
+    fun hasMicPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= 23) {
+            appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    fun onMicPermissionResult(granted: Boolean) {
+        if (granted) {
+            updateSettings(settings.copy(micCaptureEnabled = true))
+        } else {
+            updateSettings(settings.copy(micCaptureEnabled = false))
+            updateStatus(status.copy(errorMessage = "Permiso de micrófono denegado en Android"))
+        }
+    }
+
+    fun startListening() {
+        refreshNetworkInfoInternal()
+        transportController.startListening(settings.port, settings.udpEnabled)
+        mainHandler.removeCallbacks(statsRefreshRunnable)
+        mainHandler.postDelayed(statsRefreshRunnable, 1000L)
+    }
+
+    fun stopAll() {
+        mainHandler.removeCallbacks(statsRefreshRunnable)
+        audioPlayer.stop()
+        audioCapturer.stop()
+        releaseDecoder()
+        transportController.stopAll()
+        updateStatus(
+            status.copy(
+                stage = ConnectionStage.IDLE,
+                transport = TransportType.NONE,
+                codec = CodecType.NONE,
+                fps = 0,
+                bitrateKbps = 0,
+                audioSampleRate = 0,
+                audioChannels = 0,
+                micStreaming = false,
+                micSampleRate = 0
+            )
+        )
+    }
+
+    fun disconnectActiveStream() {
+        audioPlayer.stop()
+        audioCapturer.stop()
+        releaseDecoder()
+        transportController.stopAll()
+        startListening()
+        notifyStreamClosed()
+    }
+
+    fun handleAccessoryAttached(accessory: UsbAccessory) {
+        val usbManager = appContext.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
+        if (usbManager.hasPermission(accessory)) {
+            transportController.attachUsbAccessory(usbManager, accessory)
+        } else {
+            val intent = Intent(ACTION_USB_PERMISSION).setPackage(appContext.packageName)
+            val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+            val pendingIntent = PendingIntent.getBroadcast(appContext, 0, intent, flags)
+            usbManager.requestPermission(accessory, pendingIntent)
+        }
+    }
+
+    fun checkExistingAccessories() {
+        val usbManager = appContext.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
+        val list = usbManager.accessoryList ?: return
+        if (list.isNotEmpty()) {
+            handleAccessoryAttached(list[0])
+        }
+    }
+
+    fun handleAccessoryDetached(accessory: UsbAccessory?) {
+        transportController.detachUsbAccessory(accessory)
+    }
+
+    fun attachSurface(holder: SurfaceHolder) {
+        synchronized(decoderLock) {
+            attachedHolder = holder
+            activeDecoder?.attachSurface(holder, streamWidth, streamHeight)
+        }
+    }
+
+    fun detachSurface(holder: SurfaceHolder) {
+        synchronized(decoderLock) {
+            if (attachedHolder === holder) {
+                attachedHolder = null
+            }
+        }
+    }
+
+    fun setTabletScreenSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val changed = (width != tabletWidth || height != tabletHeight)
+        tabletWidth = width
+        tabletHeight = height
+        if (changed) {
+            sendDisplayInfo()
+        }
+    }
+
+    private fun sendDisplayInfo() {
+        if (tabletWidth > 0 && tabletHeight > 0) {
+            transportController.sendPacket(
+                DisplayProtocol.buildDisplayInfoPacket(tabletWidth, tabletHeight)
+            )
+        }
+    }
+
+    private fun sendAudioControl() {
+        val effectiveMic = settings.micCaptureEnabled && hasMicPermission()
+        transportController.sendPacket(
+            DisplayProtocol.buildAudioCtrlPacket(settings.audioOutputEnabled, effectiveMic)
+        )
+    }
+
+    private fun syncMicCaptureState() {
+        val connected = status.stage == ConnectionStage.HANDSHAKING ||
+            status.stage == ConnectionStage.STREAMING
+        if (connected && settings.micCaptureEnabled && hasMicPermission()) {
+            if (!audioCapturer.isRunning()) {
+                audioCapturer.start()
+            }
+        } else {
+            if (audioCapturer.isRunning()) {
+                audioCapturer.stop()
+                updateStatus(status.copy(micStreaming = false, micSampleRate = 0))
+            }
+        }
+    }
+
+    fun sendTouchEvent(action: Byte, pointerId: Int, xNorm: Float, yNorm: Float, extra: Int = 0) {
+        if (!settings.touchEnabled) return
+        val ts = (System.currentTimeMillis() and 0xFFFF).toInt()
+        val packet = DisplayProtocol.buildTouchPacket(
+            action = action,
+            pointerId = pointerId,
+            xNorm = xNorm,
+            yNorm = yNorm,
+            extra = extra,
+            timestampLo16 = ts
+        )
+        val droppable = action == DisplayProtocol.TOUCH_MOVE
+        transportController.sendPacket(packet, droppableIfBusy = droppable)
+    }
+
+    // --- TransportController.Callbacks ---
+
+    override fun onListeningStarted(port: Int) {
+        updateStatus(
+            status.copy(
+                stage = ConnectionStage.LISTENING,
+                transport = TransportType.NONE,
+                codec = CodecType.NONE,
+                audioSampleRate = 0,
+                audioChannels = 0,
+                micStreaming = false,
+                micSampleRate = 0,
+                errorMessage = null
+            )
+        )
+    }
+
+    override fun onClientConnected(transport: TransportType, details: String?) {
+        streamStartNs = System.nanoTime()
+        updateStatus(
+            status.copy(
+                stage = ConnectionStage.HANDSHAKING,
+                transport = transport,
+                aoaAccessoryName = if (transport == TransportType.USB_AOA) details else status.aoaAccessoryName,
+                errorMessage = null
+            )
+        )
+        sendDisplayInfo()
+        sendAudioControl()
+        syncMicCaptureState()
+    }
+
+    override fun onPacketReceived(packet: DisplayProtocol.Packet, transport: TransportType) {
+        bytesInWindow += (DisplayProtocol.HEADER_SIZE + packet.length)
+        val nowMs = System.currentTimeMillis()
+        val nowLo16 = (nowMs and 0xFFFF).toInt()
+        val rawDelta = (nowLo16 - packet.timestampLo16) and 0xFFFF
+        if (rawDelta in 0..2000) {
+            lastLatencyMs = if (lastLatencyMs == 0) rawDelta else ((lastLatencyMs * 3 + rawDelta) / 4)
+        }
+
+        when (packet.type) {
+            DisplayProtocol.TYPE_PING -> {
+                transportController.sendPacket(DisplayProtocol.buildPongPacket(packet.timestampLo16))
+            }
+            DisplayProtocol.TYPE_CONFIG -> {
+                val cfg = DisplayProtocol.parseConfig(packet.payload, packet.length) ?: return
+                val effectiveCodec = resolveCodec(cfg.codec)
+                configureDecoder(effectiveCodec, cfg.width, cfg.height)
+                updateStatus(
+                    status.copy(
+                        stage = ConnectionStage.STREAMING,
+                        transport = transport,
+                        codec = effectiveCodec,
+                        videoWidth = cfg.width,
+                        videoHeight = cfg.height,
+                        latencyMs = lastLatencyMs,
+                        errorMessage = null
+                    )
+                )
+                notifyStreamActivated()
+            }
+            DisplayProtocol.TYPE_H264_NAL -> {
+                if (activeCodec != CodecType.H264) {
+                    configureDecoder(CodecType.H264, streamWidth, streamHeight)
+                    updateStatus(
+                        status.copy(
+                            stage = ConnectionStage.STREAMING,
+                            transport = transport,
+                            codec = CodecType.H264,
+                            videoWidth = streamWidth,
+                            videoHeight = streamHeight
+                        )
+                    )
+                    notifyStreamActivated()
+                }
+                val ptsUs = (System.nanoTime() - streamStartNs) / 1000L
+                synchronized(decoderLock) {
+                    activeDecoder?.decodeFrame(packet.payload, packet.length, packet.flags, ptsUs)
+                }
+            }
+            DisplayProtocol.TYPE_MJPEG_FRAME -> {
+                if (activeCodec != CodecType.MJPEG) {
+                    configureDecoder(CodecType.MJPEG, streamWidth, streamHeight)
+                    updateStatus(
+                        status.copy(
+                            stage = ConnectionStage.STREAMING,
+                            transport = transport,
+                            codec = CodecType.MJPEG,
+                            videoWidth = streamWidth,
+                            videoHeight = streamHeight
+                        )
+                    )
+                    notifyStreamActivated()
+                }
+                val ptsUs = (System.nanoTime() - streamStartNs) / 1000L
+                val dispatched = synchronized(decoderLock) {
+                    val dec = activeDecoder
+                    if (dec is MjpegSurfaceDecoder) {
+                        dec.decodeFrame(packet.payload, packet.length, packet.flags, ptsUs)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!dispatched && transport != TransportType.USB_UDP) {
+                    videoFramePool.recycle(packet.payload)
+                }
+            }
+            DisplayProtocol.TYPE_AUDIO_CONFIG -> {
+                if (!settings.audioOutputEnabled) return
+                val audioCfg = DisplayProtocol.parseAudioConfig(packet.payload, packet.length) ?: return
+                val ok = audioPlayer.configure(audioCfg.sampleRate, audioCfg.channels)
+                if (ok) {
+                    updateStatus(
+                        status.copy(
+                            audioSampleRate = audioCfg.sampleRate,
+                            audioChannels = audioCfg.channels
+                        )
+                    )
+                } else {
+                    updateStatus(
+                        status.copy(
+                            audioSampleRate = 0,
+                            audioChannels = 0,
+                            errorMessage = "AudioTrack no soportado (${audioCfg.sampleRate}Hz)"
+                        )
+                    )
+                }
+            }
+            DisplayProtocol.TYPE_AUDIO_PCM -> {
+                if (!settings.audioOutputEnabled) return
+                if (status.audioSampleRate == 0) {
+                    if (audioPlayer.configure(44100, 2)) {
+                        updateStatus(status.copy(audioSampleRate = 44100, audioChannels = 2))
+                    } else {
+                        return
+                    }
+                }
+                audioPlayer.enqueuePcm(packet.payload, packet.length)
+            }
+        }
+    }
+
+    override fun onClientDisconnected(transport: TransportType, reason: String?) {
+        if (status.transport == transport || status.stage == ConnectionStage.STREAMING) {
+            audioPlayer.stop()
+            audioCapturer.stop()
+            releaseDecoder()
+            updateStatus(
+                status.copy(
+                    stage = ConnectionStage.LISTENING,
+                    transport = TransportType.NONE,
+                    codec = CodecType.NONE,
+                    fps = 0,
+                    bitrateKbps = 0,
+                    audioSampleRate = 0,
+                    audioChannels = 0,
+                    micStreaming = false,
+                    micSampleRate = 0,
+                    errorMessage = reason
+                )
+            )
+            notifyStreamClosed()
+        }
+    }
+
+    override fun onTransportError(message: String) {
+        updateStatus(
+            status.copy(
+                stage = ConnectionStage.ERROR,
+                errorMessage = message
+            )
+        )
+    }
+
+    private fun resolveCodec(incoming: CodecType): CodecType {
+        return when (settings.codecPreference) {
+            CodecPreference.AUTO -> incoming
+            CodecPreference.H264_ONLY -> CodecType.H264
+            CodecPreference.MJPEG_ONLY -> CodecType.MJPEG
+        }
+    }
+
+    private fun configureDecoder(codec: CodecType, width: Int, height: Int) {
+        synchronized(decoderLock) {
+            val sizeChanged = (width != streamWidth || height != streamHeight)
+            val codecChanged = (codec != activeCodec)
+            if (!sizeChanged && !codecChanged && activeDecoder != null) {
+                return
+            }
+
+            activeDecoder?.release()
+            streamWidth = width
+            streamHeight = height
+            activeCodec = codec
+
+            val decoder: VideoDecoder = when (codec) {
+                CodecType.H264 -> H264HardwareDecoder(
+                    onFrameRendered = { framesInWindow++ },
+                    onError = { err ->
+                        updateStatus(status.copy(errorMessage = err))
+                    }
+                )
+                CodecType.MJPEG, CodecType.NONE -> MjpegSurfaceDecoder(
+                    onFrameRendered = { framesInWindow++ },
+                    framePool = videoFramePool
+                ).apply {
+                    setScaleMode(settings.scaleMode)
+                }
+            }
+
+            activeDecoder = decoder
+            val holder = attachedHolder
+            if (holder != null) {
+                decoder.attachSurface(holder, streamWidth, streamHeight)
+            }
+        }
+    }
+
+    private fun releaseDecoder() {
+        synchronized(decoderLock) {
+            activeDecoder?.release()
+            activeDecoder = null
+            activeCodec = CodecType.NONE
+        }
+        videoFramePool.clear()
+    }
+
+    private fun refreshNetworkAndStats() {
+        val now = System.currentTimeMillis()
+        val elapsedMs = (now - windowStartMs).coerceAtLeast(1L)
+        val fps = ((framesInWindow * 1000L) / elapsedMs).toInt()
+        val kbps = (((bytesInWindow * 8L) / elapsedMs)).toInt()
+        framesInWindow = 0
+        bytesInWindow = 0L
+        windowStartMs = now
+
+        val ifaces = UsbNetworkHelper.findActiveIpv4Interfaces()
+        val usbIps = ifaces.map { iface ->
+            if (iface.isUsbLike) "[USB] ${iface.ipAddress} (${iface.interfaceName})"
+            else "${iface.ipAddress} (${iface.interfaceName})"
+        }
+        val usbPlugged = UsbNetworkHelper.isUsbPowerConnected(appContext)
+
+        updateStatus(
+            status.copy(
+                fps = fps,
+                bitrateKbps = kbps,
+                latencyMs = lastLatencyMs,
+                usbIpAddresses = usbIps,
+                usbCablePlugged = usbPlugged
+            )
+        )
+    }
+
+    private fun refreshNetworkInfoInternal() {
+        val ifaces = UsbNetworkHelper.findActiveIpv4Interfaces()
+        val usbIps = ifaces.map { "${it.ipAddress} (${it.interfaceName})" }
+        val usbPlugged = UsbNetworkHelper.isUsbPowerConnected(appContext)
+        updateStatus(
+            status.copy(
+                usbIpAddresses = usbIps,
+                usbCablePlugged = usbPlugged
+            )
+        )
+    }
+
+    private fun updateStatus(newStatus: ConnectionStatus) {
+        status = newStatus
+        mainHandler.post {
+            for (listener in listeners) {
+                listener.onStatusChanged(newStatus)
+            }
+        }
+    }
+
+    private fun notifyStreamActivated() {
+        mainHandler.post {
+            for (listener in listeners) {
+                listener.onStreamActivated()
+            }
+        }
+    }
+
+    private fun notifyStreamClosed() {
+        mainHandler.post {
+            for (listener in listeners) {
+                listener.onStreamClosed()
+            }
+        }
+    }
+
+    companion object {
+        const val ACTION_USB_PERMISSION = "com.aistudio.usbdisplay.qkmvxr.USB_PERMISSION"
+
+        @Volatile
+        private var instance: StreamSessionManager? = null
+
+        fun getInstance(context: Context): StreamSessionManager {
+            return instance ?: synchronized(this) {
+                instance ?: StreamSessionManager(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}

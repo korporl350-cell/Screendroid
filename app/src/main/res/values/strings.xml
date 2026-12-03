@@ -1,0 +1,58 @@
+<resources>
+    <string name="app_name">USB Display</string>
+    <string name="app_subtitle">Monitor secundario USB de baja latencia</string>
+    <string name="btn_pc_guide">Guía y Script PC</string>
+    <string name="btn_restart_listener">Reiniciar escucha</string>
+    <string name="btn_open_monitor">Abrir pantalla</string>
+    <string name="btn_scan_aoa">Detectar USB AOA</string>
+    <string name="btn_copy_adb">Copiar comando ADB</string>
+    <string name="btn_open_tethering">Ajustes USB Red</string>
+    <string name="btn_apply_port">Aplicar puerto</string>
+    <string name="btn_copy_script">Copiar script</string>
+    <string name="btn_share_script">Exportar / Compartir .py</string>
+    <string name="btn_disconnect">Desconectar</string>
+    <string name="btn_osd">OSD</string>
+
+    <string name="status_listening">Escuchando USB y red local</string>
+    <string name="status_handshaking">Negociando flujo USB…</string>
+    <string name="status_streaming">Monitor secundario activo</string>
+    <string name="status_idle">En reposo</string>
+    <string name="status_error">Requiere atención</string>
+
+    <string name="cable_connected">Cable USB detectado</string>
+    <string name="cable_disconnected">Conecta el cable USB al computador</string>
+
+    <string name="section_transports">Modos de conexión USB</string>
+    <string name="section_settings">Ajustes de recepción</string>
+
+    <string name="aoa_title">1. USB AOA (Automático sin ADB)</string>
+    <string name="aoa_desc">Al conectar la tablet al PC con el script en modo AOA, esta app se abre sola y recibe el video directo por el bus USB.</string>
+
+    <string name="adb_title">2. ADB Forward (Baja latencia API 16)</string>
+    <string name="adb_desc">Compatible con Android 4.1/4.2 usando depuración USB. Ejecuta en tu PC:</string>
+
+    <string name="rndis_title">3. USB Tethering / RNDIS (Red por cable)</string>
+    <string name="rndis_desc">Activa Anclaje USB en Android y conecta el PC a la IP de la tablet por TCP o UDP sin ADB.</string>
+
+    <string name="label_port">Puerto TCP/UDP de escucha</string>
+    <string name="label_codec">Códec de video</string>
+    <string name="label_scale">Modo de ajuste en pantalla</string>
+    <string name="label_touch_backchannel">Enviar toques y arrastres al PC</string>
+    <string name="label_audio_output">Salida de audio del PC en la tablet</string>
+    <string name="label_mic_capture">Capturar micrófono de la tablet hacia el PC</string>
+    <string name="label_keep_screen_on">Mantener pantalla siempre encendida</string>
+    <string name="label_lock_landscape">Forzar orientación horizontal en monitor</string>
+    <string name="label_udp_mode">Habilitar receptor UDP de baja latencia</string>
+    <string name="label_auto_open_monitor">Abrir pantalla monitor automáticamente al iniciar</string>
+    <string name="btn_osd_settings">Ajustes USB y Guía PC</string>
+
+    <string name="standby_waiting">Esperando flujo de video por USB…</string>
+    <string name="standby_hint">Conecta el cable y ejecuta usb_display_host.py en tu PC</string>
+
+    <string name="guide_title">Configurar computador (PC)</string>
+    <string name="guide_subtitle">Crea un segundo monitor nativo y transmite por USB</string>
+    <string name="tab_windows">Windows</string>
+    <string name="tab_linux">Linux</string>
+    <string name="tab_macos">macOS</string>
+    <string name="script_header">Script acompañante (usb_display_host.py)</string>
+</resources>
