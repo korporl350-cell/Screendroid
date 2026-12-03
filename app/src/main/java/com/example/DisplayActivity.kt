@@ -42,6 +42,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     private lateinit var panelOsd: ScrollView
     private lateinit var tvOsdTelemetry: TextView
     private lateinit var btnOsdAudio: Button
+    private lateinit var btnOsdWinVol: Button
     private lateinit var btnOsdMic: Button
     private lateinit var btnOsdTouch: Button
     private lateinit var btnOsdScale: Button
@@ -55,8 +56,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     private var lastTwoFingerY = 0f
 
     private val autoHideOsdRunnable = Runnable {
-        panelOsd.visibility = View.GONE
-        btnOsdToggle.visibility = View.VISIBLE
+        hideOsdMenu(animate = true)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -122,6 +122,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         panelOsd = findViewById(R.id.panel_osd)
         tvOsdTelemetry = findViewById(R.id.tv_osd_telemetry)
         btnOsdAudio = findViewById(R.id.btn_osd_toggle_audio)
+        btnOsdWinVol = findViewById(R.id.btn_osd_toggle_win_vol)
         btnOsdMic = findViewById(R.id.btn_osd_toggle_mic)
         btnOsdTouch = findViewById(R.id.btn_osd_toggle_touch)
         btnOsdScale = findViewById(R.id.btn_osd_toggle_scale)
@@ -143,11 +144,17 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
     private fun wireSurfaceTouch() {
         videoSurface.setOnTouchListener { v, event ->
+            if (panelOsd.visibility == View.VISIBLE && event.actionMasked == MotionEvent.ACTION_DOWN) {
+                hideOsdMenu(animate = true)
+                suppressTouchUntilLift = true
+                return@setOnTouchListener true
+            }
             if (!sessionManager.getSettings().touchEnabled) return@setOnTouchListener false
             val w = v.width.coerceAtLeast(1).toFloat()
             val h = v.height.coerceAtLeast(1).toFloat()
 
-            val (xNorm, yNorm) = normalizeTouch(event.x, event.y, w, h)
+            val xNorm = (event.x / w).coerceIn(0f, 1f)
+            val yNorm = (event.y / h).coerceIn(0f, 1f)
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -216,28 +223,28 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         }
     }
 
-    private fun normalizeTouch(x: Float, y: Float, viewW: Float, viewH: Float): Pair<Float, Float> {
-        return Pair((x / viewW).coerceIn(0f, 1f), (y / viewH).coerceIn(0f, 1f))
-    }
-
     private fun wireOsdControls() {
         updateOsdButtons()
+        btnOsdToggle.alpha = OSD_TAB_IDLE_ALPHA
 
         btnOsdToggle.setOnClickListener {
-            btnOsdToggle.visibility = View.GONE
-            panelOsd.visibility = View.VISIBLE
-            resetOsdAutoHide()
+            showOsdMenu()
         }
 
         findViewById<Button>(R.id.btn_osd_close).setOnClickListener {
-            handler.removeCallbacks(autoHideOsdRunnable)
-            panelOsd.visibility = View.GONE
-            btnOsdToggle.visibility = View.VISIBLE
+            hideOsdMenu(animate = true)
         }
 
         btnOsdAudio.setOnClickListener {
             val s = sessionManager.getSettings()
             sessionManager.updateSettings(s.copy(audioOutputEnabled = !s.audioOutputEnabled))
+            updateOsdButtons()
+            resetOsdAutoHide()
+        }
+
+        btnOsdWinVol.setOnClickListener {
+            val s = sessionManager.getSettings()
+            sessionManager.updateSettings(s.copy(winVolumeSyncEnabled = !s.winVolumeSyncEnabled))
             updateOsdButtons()
             resetOsdAutoHide()
         }
@@ -271,6 +278,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         }
 
         findViewById<Button>(R.id.btn_osd_settings).setOnClickListener {
+            hideOsdMenu(animate = false)
             val intent = Intent(this, MainActivity::class.java).apply {
                 putExtra(MainActivity.EXTRA_STAY_IN_SETTINGS, true)
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -279,6 +287,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         }
 
         findViewById<Button>(R.id.btn_osd_disconnect).setOnClickListener {
+            hideOsdMenu(animate = false)
             sessionManager.disconnectActiveStream()
             val intent = Intent(this, MainActivity::class.java).apply {
                 putExtra(MainActivity.EXTRA_STAY_IN_SETTINGS, true)
@@ -289,9 +298,74 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         }
     }
 
+    private fun showOsdMenu() {
+        updateOsdButtons()
+        btnOsdToggle.animate().cancel()
+        btnOsdToggle.visibility = View.GONE
+
+        panelOsd.animate().cancel()
+        panelOsd.visibility = View.VISIBLE
+        panelOsd.alpha = 0f
+        panelOsd.translationX = 48f
+        panelOsd.animate()
+            .translationX(0f)
+            .alpha(1f)
+            .setDuration(180L)
+            .start()
+        resetOsdAutoHide()
+    }
+
+    private fun hideOsdMenu(animate: Boolean) {
+        handler.removeCallbacks(autoHideOsdRunnable)
+        panelOsd.animate().cancel()
+        if (!animate || panelOsd.visibility != View.VISIBLE) {
+            panelOsd.visibility = View.GONE
+            panelOsd.alpha = 1f
+            panelOsd.translationX = 0f
+            showOsdEdgeTab(animate = false)
+            return
+        }
+        panelOsd.animate()
+            .translationX(48f)
+            .alpha(0f)
+            .setDuration(160L)
+            .withEndAction {
+                panelOsd.visibility = View.GONE
+                panelOsd.alpha = 1f
+                panelOsd.translationX = 0f
+                showOsdEdgeTab(animate = true)
+            }
+            .start()
+    }
+
+    private fun showOsdEdgeTab(animate: Boolean) {
+        btnOsdToggle.animate().cancel()
+        btnOsdToggle.visibility = View.VISIBLE
+        if (animate) {
+            btnOsdToggle.alpha = 0f
+            btnOsdToggle.animate()
+                .alpha(OSD_TAB_IDLE_ALPHA)
+                .setDuration(150L)
+                .start()
+        } else {
+            btnOsdToggle.alpha = OSD_TAB_IDLE_ALPHA
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (panelOsd.visibility == View.VISIBLE) {
+            hideOsdMenu(animate = true)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
     private fun updateOsdButtons() {
         val s = sessionManager.getSettings()
         btnOsdAudio.text = if (s.audioOutputEnabled) "Audio PC: ON" else "Audio PC: OFF"
+        btnOsdWinVol.text = if (s.winVolumeSyncEnabled) "Vol. Windows: Sync" else "Vol. Windows: Fijo"
         btnOsdMic.text = if (s.micCaptureEnabled) "Micrófono: ON" else "Micrófono: OFF"
         btnOsdTouch.text = if (s.touchEnabled) "Control táctil: ON" else "Control táctil: OFF"
         btnOsdScale.text = if (s.scaleMode == ScaleMode.FIT) "Escala: Ajustar" else "Escala: Llenar"
@@ -315,7 +389,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
     private fun resetOsdAutoHide() {
         handler.removeCallbacks(autoHideOsdRunnable)
-        handler.postDelayed(autoHideOsdRunnable, 5000L)
+        handler.postDelayed(autoHideOsdRunnable, AUTO_HIDE_OSD_DELAY_MS)
     }
 
     @Suppress("DEPRECATION")
@@ -471,5 +545,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
     companion object {
         private const val REQ_RECORD_AUDIO = 402
+        private const val AUTO_HIDE_OSD_DELAY_MS = 4000L
+        private const val OSD_TAB_IDLE_ALPHA = 0.28f
     }
 }

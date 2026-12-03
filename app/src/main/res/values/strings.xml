@@ -1,6 +1,5 @@
 <resources>
     <string name="app_name">Screendroid</string>
-    <string name="app_subtitle">Monitor secundario USB de baja latencia</string>
     <string name="btn_pc_guide">Guía y Script PC</string>
     <string name="btn_restart_listener">Reiniciar escucha</string>
     <string name="btn_open_monitor">Abrir pantalla</string>
@@ -11,7 +10,8 @@
     <string name="btn_copy_script">Copiar script</string>
     <string name="btn_share_script">Exportar / Compartir .py</string>
     <string name="btn_disconnect">Desconectar</string>
-    <string name="btn_osd">OSD</string>
+    <string name="btn_osd">‹</string>
+    <string name="btn_osd_tab_desc">Abrir menú OSD</string>
 
     <string name="status_listening">Escuchando USB y red local</string>
     <string name="status_handshaking">Negociando flujo USB…</string>
@@ -39,9 +39,9 @@
     <string name="label_scale">Modo de ajuste en pantalla</string>
     <string name="label_touch_backchannel">Enviar toques y arrastres al PC</string>
     <string name="label_audio_output">Salida de audio del PC en la tablet</string>
+    <string name="label_win_volume_sync">Sincronizar volumen y silencio nativo de Windows</string>
     <string name="label_mic_capture">Capturar micrófono de la tablet hacia el PC</string>
     <string name="label_keep_screen_on">Mantener pantalla siempre encendida</string>
-    <string name="label_lock_landscape">Forzar orientación horizontal en monitor</string>
     <string name="label_udp_mode">Habilitar receptor UDP de baja latencia</string>
     <string name="label_auto_open_monitor">Abrir pantalla monitor automáticamente al iniciar</string>
     <string name="btn_osd_settings">Ajustes USB y Guía PC</string>
@@ -57,7 +57,7 @@
     <string name="script_header">Script acompañante (usb_display_host.py)</string>
 
     <string name="section_about">Acerca de y Licencia</string>
-    <string name="about_version">Screendroid v1.1</string>
+    <string name="about_version">Screendroid v1.1.1</string>
     <string name="about_author">Autor / Empresa: KorCore Sym</string>
     <string name="about_license">Licencia: GNU General Public License v3.0 (GPLv3)</string>
     <string name="about_repo">Repositorio: https://github.com/korporl350-cell/Screendroid</string>

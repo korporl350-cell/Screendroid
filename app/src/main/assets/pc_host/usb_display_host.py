@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Screendroid Host v1.1 (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
+Screendroid Host v1.1.1 (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
 Autor    : KorCore Sym
 Licencia : GNU General Public License v3.0 (GPLv3)
 Repo     : https://github.com/korporl350-cell/Screendroid
@@ -10,8 +10,8 @@ Transmite el Monitor 2 (por defecto) a tablets Android 4.1/4.2 (API 16+) por cab
 Caracteristicas clave:
   - Pipeline de video en 3 etapas paralelas (Captura -> Codificacion multi-hilo -> Envio USB)
     con soporte automatico para PyTurboJPEG SIMD, OpenCV o Pillow multi-hilo (y H.264 ffmpeg).
-  - Audio PC -> Tablet robusto (WASAPI Loopback Float32/Int16 + resampling automatico a 44100 Hz
-    compatible con Android 4.1/4.2 + fallback soundcard + tecla [A] en vivo).
+  - Audio PC -> Tablet robusto (WASAPI Loopback Float32/Int16 + volumen/mute nativo Windows
+    activable en vivo + resampling a 44100 Hz para Android 4.1/4.2 + teclas [A] y [W]).
   - Microfono Tablet -> PC hacia VB-Cable (CABLE Input), altavoces (--mic-out speaker) o .wav.
   - Dibuja el puntero del mouse de Windows sobre la 2.a pantalla y ajusta resolucion/aspecto.
 
@@ -440,14 +440,17 @@ def parse_resolution(res_str: str) -> tuple:
 
 class MonitorState:
     """Tracks active monitor selection, tablet dimensions, and bidirectional audio toggles/status."""
-    def __init__(self, initial_idx: int, local_audio_enabled: bool = True):
+    def __init__(self, initial_idx: int, local_audio_enabled: bool = True, local_win_volume_enabled: bool = True):
         self.lock = threading.Lock()
         self.requested_idx = initial_idx
+        self.rescan_requested = False
         self.tablet_w = 1280
         self.tablet_h = 800
         self.tablet_info_updated = False
         self.local_audio_enabled = local_audio_enabled
         self.remote_audio_enabled = True
+        self.local_win_volume_enabled = local_win_volume_enabled
+        self.remote_win_volume_enabled = True
         self.remote_mic_enabled = False
         self.audio_out_status = "Inicializando..." if local_audio_enabled else "Desactivado (--no-audio)"
         self.mic_in_status = "En espera (activa 'Micrófono' en tablet)"
@@ -461,19 +464,40 @@ class MonitorState:
         with self.lock:
             self.requested_idx = idx
 
+    def request_rescan(self):
+        with self.lock:
+            self.rescan_requested = True
+
+    def consume_rescan(self) -> bool:
+        with self.lock:
+            flag = self.rescan_requested
+            self.rescan_requested = False
+            return flag
+
     def toggle_local_audio(self) -> bool:
         with self.lock:
             self.local_audio_enabled = not self.local_audio_enabled
             return self.local_audio_enabled
 
+    def toggle_local_win_volume(self) -> bool:
+        with self.lock:
+            self.local_win_volume_enabled = not self.local_win_volume_enabled
+            return self.local_win_volume_enabled
+
     def is_audio_out_active(self) -> bool:
         with self.lock:
             return self.local_audio_enabled and self.remote_audio_enabled
 
-    def set_remote_audio_ctrl(self, speaker_on: bool, mic_on: bool):
+    def is_win_volume_sync_active(self) -> bool:
+        with self.lock:
+            return self.local_win_volume_enabled and self.remote_win_volume_enabled
+
+    def set_remote_audio_ctrl(self, speaker_on: bool, mic_on: bool, win_vol_sync=None):
         with self.lock:
             self.remote_audio_enabled = speaker_on
             self.remote_mic_enabled = mic_on
+            if win_vol_sync is not None:
+                self.remote_win_volume_enabled = bool(win_vol_sync)
 
     def set_audio_status(self, text: str):
         with self.lock:
@@ -503,6 +527,7 @@ class MonitorState:
 
 def print_monitors_banner(monitors: list, active_idx: int, tablet_w: int, tablet_h: int, state: MonitorState):
     audio_out_status, mic_in_status = state.get_audio_summary()
+    win_vol_txt = "Sync" if state.is_win_volume_sync_active() else "Fijo 100%"
     print("\n" + "=" * 72)
     print(f"  USB DISPLAY HOST | Tablet detectada: {tablet_w}x{tablet_h}")
     print("=" * 72)
@@ -511,17 +536,36 @@ def print_monitors_banner(monitors: list, active_idx: int, tablet_w: int, tablet
         tag = "  <-- ACTIVO" if idx == active_idx else ""
         print(f"  [{idx}] Monitor {idx}: {m['width']}x{m['height']} en ({m['left']}, {m['top']}) [{role}]{tag}")
     print("-" * 72)
-    print(f"  Audio PC -> Tablet : {audio_out_status}")
+    print(f"  Audio PC -> Tablet : {audio_out_status} | Vol.Win: {win_vol_txt}")
     print(f"  Mic Tablet -> PC   : {mic_in_status}")
     if len(monitors) == 1:
         print("\n  [AVISO] Windows solo detecta 1 monitor activo (usando Monitor 1).")
         print("  Pulsa Win + P -> 'Extender' y luego pulsa [R] aqui para activar Monitor 2.")
     else:
         print(f"\n  Transmitiendo Monitor {active_idx} con puntero visible.")
-        print(f"  Teclas: [1..{len(monitors)}] cambiar monitor | [A] audio PC ON/OFF | [Q] salir.")
+        print(f"  Teclas: [1..{len(monitors)}] monitor | [A] audio ON/OFF | [W] vol.Windows | [R] reescanear | [Q] salir.")
 
 
 def start_live_key_listener(state: MonitorState):
+    def handle_key(ch: str) -> bool:
+        if ch == "q":
+            state.stop_requested = True
+            return True
+        if ch.isdigit():
+            num = int(ch)
+            if num >= 1:
+                state.set_index(num)
+        elif ch == "r":
+            state.set_index(2)
+            state.request_rescan()
+        elif ch == "a":
+            on = state.toggle_local_audio()
+            print(f"\n-> Audio PC -> Tablet: {'ACTIVO' if on else 'SILENCIADO'}")
+        elif ch == "w":
+            on = state.toggle_local_win_volume()
+            print(f"\n-> Volumen nativo Windows: {'SINCRONIZADO' if on else 'FIJO (100%)'}")
+        return False
+
     def loop():
         while not state.stop_requested:
             try:
@@ -533,37 +577,16 @@ def start_live_key_listener(state: MonitorState):
                             if msvcrt.kbhit():
                                 msvcrt.getwch()
                             continue
-                        ch = raw_ch.strip().lower()
-                        if ch == "q":
-                            state.stop_requested = True
+                        if handle_key(raw_ch.strip().lower()):
                             break
-                        elif ch.isdigit():
-                            num = int(ch)
-                            if num >= 1:
-                                state.set_index(num)
-                        elif ch == "r":
-                            state.set_index(2)
-                        elif ch == "a":
-                            on = state.toggle_local_audio()
-                            print(f"\n-> Audio PC -> Tablet: {'ACTIVO' if on else 'SILENCIADO'}")
                     time.sleep(0.08)
                 else:
                     import select
                     r, _, _ = select.select([sys.stdin], [], [], 0.25)
                     if r:
                         line = sys.stdin.readline().strip().lower()
-                        if line == "q":
-                            state.stop_requested = True
+                        if handle_key(line):
                             break
-                        elif line.isdigit():
-                            num = int(line)
-                            if num >= 1:
-                                state.set_index(num)
-                        elif line == "r":
-                            state.set_index(2)
-                        elif line == "a":
-                            on = state.toggle_local_audio()
-                            print(f"\n-> Audio PC -> Tablet: {'ACTIVO' if on else 'SILENCIADO'}")
             except Exception:
                 time.sleep(0.2)
 
@@ -950,13 +973,13 @@ class WindowsEndpointVolumeReader:
         self.enabled = bool(enabled and sys.platform == "win32")
         self.poll_interval = max(0.02, poll_interval)
         self.available = False
+        self._initialized = False
         self._ole32 = None
         self._co_uninit = False
         self._enum_ptr = None
         self._vol_ptr = None
         self._release_fn = None
         self._get_default_fn = None
-        self._activate_fn = None
         self._get_db_fn = None
         self._get_scalar_fn = None
         self._get_mute_fn = None
@@ -964,7 +987,15 @@ class WindowsEndpointVolumeReader:
         self._last_rebind = 0.0
         self._cached_gain = 1.0
         if self.enabled:
+            self._ensure_initialized()
+
+    def _ensure_initialized(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        if not self._initialized:
+            self._initialized = True
             self._init_com()
+        return self.available
 
     def _init_com(self):
         try:
@@ -1107,14 +1138,16 @@ class WindowsEndpointVolumeReader:
         return max(0.0, min(1.0, float(scalar) ** 1.6))
 
     def get_gain(self) -> float:
-        if not self.available:
+        if sys.platform != "win32":
+            return 1.0
+        if not self._ensure_initialized():
             return 1.0
         now = time.perf_counter()
         if (now - self._last_poll) < self.poll_interval:
             return self._cached_gain
         self._last_poll = now
 
-        if (now - self._last_rebind) >= 1.5 or self._vol_ptr is None:
+        if (now - self._last_rebind) >= 3.0 or self._vol_ptr is None:
             self._bind_default_endpoint()
 
         if self._vol_ptr is None or not self._vol_ptr.value:
@@ -1200,11 +1233,20 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
             samples = samples.reshape(-1, src_channels)
             if src_channels > 2:
                 samples = samples[:, :2]
+            in_frames = samples.shape[0]
+            if in_frames > 1 and src_rate != dst_rate and src_rate > 0 and dst_rate > 0:
+                out_frames = max(1, int(round(in_frames * (dst_rate / float(src_rate)))))
+                pos = _np.linspace(0.0, in_frames - 1, out_frames)
+                idx0 = _np.floor(pos).astype(_np.int32)
+                idx1 = _np.minimum(idx0 + 1, in_frames - 1)
+                frac = (pos - idx0).astype(_np.float32)[:, None]
+                samples = samples[idx0] * (1.0 - frac) + samples[idx1] * frac
             pcm_i16 = _np.clip(samples * (32767.0 * gain), -32768.0, 32767.0).astype(_np.int16)
-        else:
-            pcm_i16 = _np.frombuffer(raw_bytes, dtype=_np.int16).reshape(-1, src_channels)
-            if src_channels > 2:
-                pcm_i16 = pcm_i16[:, :2]
+            return _np.ascontiguousarray(pcm_i16).tobytes(), out_ch
+
+        pcm_i16 = _np.frombuffer(raw_bytes, dtype=_np.int16).reshape(-1, src_channels)
+        if src_channels > 2:
+            pcm_i16 = pcm_i16[:, :2]
 
         in_frames = pcm_i16.shape[0]
         if in_frames > 1 and src_rate != dst_rate and src_rate > 0 and dst_rate > 0:
@@ -1217,7 +1259,7 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
             if gain < 0.9999:
                 interp = interp * gain
             pcm_i16 = _np.clip(interp, -32768.0, 32767.0).astype(_np.int16)
-        elif not is_float32 and gain < 0.9999:
+        elif gain < 0.9999:
             pcm_i16 = _np.clip(pcm_i16.astype(_np.float32) * gain, -32768.0, 32767.0).astype(_np.int16)
 
         return _np.ascontiguousarray(pcm_i16).tobytes(), out_ch
@@ -1599,7 +1641,7 @@ def _send_audio(transport, pkt: bytes):
         transport.send(pkt)
 
 
-def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: threading.Event, audio_device_idx=None, ready_event: threading.Event = None, sync_win_volume: bool = True):
+def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: threading.Event, audio_device_idx=None, ready_event: threading.Event = None):
     """Captures Windows system audio (WASAPI loopback or soundcard) and streams 44100Hz Int16 PCM to tablet."""
     def signal_ready():
         if ready_event is not None:
@@ -1637,7 +1679,7 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
                 return
 
             stream, is_float, src_ch, src_rate, fmt_label = _open_loopback_stream(pa_mod, p, loopback_dev, audio_q)
-            vol_reader = WindowsEndpointVolumeReader(enabled=sync_win_volume)
+            vol_reader = WindowsEndpointVolumeReader(enabled=state.is_win_volume_sync_active())
             out_ch = 2 if src_ch >= 2 else 1
             dev_name = loopback_dev.get("name", "Windows Audio")
             vol_tag = " | Vol Windows: Sync" if vol_reader.available else ""
@@ -1661,7 +1703,7 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
                     sent_cfg = False
                     continue
 
-                gain = vol_reader.get_gain()
+                gain = vol_reader.get_gain() if state.is_win_volume_sync_active() else 1.0
                 pcm16, effective_ch = convert_to_pcm16_stereo(
                     raw_pcm, is_float, src_ch, src_rate, TARGET_ANDROID_AUDIO_RATE, gain=gain
                 )
@@ -1694,7 +1736,7 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
         try:
             speaker = sc_mod.default_speaker()
             mic = sc_mod.get_microphone(id=str(speaker.name), include_loopback=True)
-            vol_reader = WindowsEndpointVolumeReader(enabled=sync_win_volume)
+            vol_reader = WindowsEndpointVolumeReader(enabled=state.is_win_volume_sync_active())
             vol_tag = " | Vol Windows: Sync" if vol_reader.available else ""
             state.set_audio_status(f"ACTIVO (soundcard) -> {speaker.name} @ {TARGET_ANDROID_AUDIO_RATE}Hz{vol_tag}")
             sent_cfg = False
@@ -1710,7 +1752,7 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
                     if not state.is_audio_out_active():
                         sent_cfg = False
                         continue
-                    gain = vol_reader.get_gain()
+                    gain = vol_reader.get_gain() if state.is_win_volume_sync_active() else 1.0
                     if gain <= 0.0:
                         pcm16 = silent_chunk
                     elif _np is not None:
@@ -1762,7 +1804,8 @@ def start_backchannel_and_ping(transport, injector: TouchInjector, state: Monito
                         elif pkt_type == TYPE_MIC_PCM:
                             mic_receiver.enqueue_pcm(payload)
                         elif pkt_type == TYPE_AUDIO_CTRL and len(payload) >= 2:
-                            state.set_remote_audio_ctrl(payload[0] != 0, payload[1] != 0)
+                            win_vol = (payload[2] != 0) if len(payload) >= 3 else None
+                            state.set_remote_audio_ctrl(payload[0] != 0, payload[1] != 0, win_vol)
                     except Exception:
                         # Isolate non-fatal handler error so touch/mic backchannel stays alive
                         continue
@@ -1836,7 +1879,7 @@ def print_startup_banner():
  |_|\_\___/|_|   \____\___/|_|  \___| |____/ \__, |_| |_| |_|
                                              |___/
 ======================================================================
-  SCREENDROID HOST v1.1  |  Autor: KorCore Sym
+  SCREENDROID HOST v1.1.1  |  Autor: KorCore Sym
   Licencia : GNU General Public License v3.0 (GPLv3)
   Repo     : https://github.com/korporl350-cell/Screendroid
 ======================================================================
@@ -2000,7 +2043,8 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             while not _is_stopped() and not raw_mailbox.closed:
                 new_tw, new_th, tab_updated = state.consume_tablet_size()
                 desired = state.get_index()
-                if desired != active_idx or tab_updated:
+                rescan = state.consume_rescan()
+                if desired != active_idx or tab_updated or rescan:
                     tablet_w, tablet_h = new_tw, new_th
                     if saved_win_mode:
                         restore_windows_monitor_resolution(saved_win_mode)
@@ -2069,7 +2113,8 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                     if not need_resize:
                         if cursor is not None:
                             buf = raw_buf if isinstance(raw_buf, bytearray) else bytearray(raw_buf)
-                            paint_cursor_on_bgra(buf, src_w, src_h, cursor[0], cursor[1], cursor[2], 1)
+                            c_scale = 2 if src_w >= 1600 else 1
+                            paint_cursor_on_bgra(buf, src_w, src_h, cursor[0], cursor[1], cursor[2], c_scale)
                         else:
                             buf = raw_buf if isinstance(raw_buf, (bytes, bytearray)) else bytes(raw_buf)
                         jpeg_bytes = tj.encode(
@@ -2305,7 +2350,8 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
             try:
                 while proc.poll() is None and not _is_stopped() and not feed_box.closed:
                     _, _, tab_changed = state.consume_tablet_size()
-                    if state.get_index() != active_idx or tab_changed:
+                    rescan = state.consume_rescan()
+                    if state.get_index() != active_idx or tab_changed or rescan:
                         reconfigure_requested[0] = True
                         break
                     try:
@@ -2450,6 +2496,7 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
         feed_box.close()
         grab_thread.join(timeout=0.8)
         write_thread.join(timeout=0.8)
+        err_thread.join(timeout=0.3)
         if hasattr(transport, "is_broken") and transport.is_broken():
             return "transport_error"
         if _is_stopped():
@@ -2552,7 +2599,7 @@ def main():
     parser.add_argument("--quality", type=int, default=50, help="Calidad Turbo MJPEG (1-100, menor=mas FPS)")
     parser.add_argument("--bitrate", default="2500k", help="Bitrate H.264")
     parser.add_argument("--no-audio", action="store_true", help="Desactivar salida de audio del PC hacia la tablet")
-    parser.add_argument("--no-win-volume", action="store_true", help="Ignorar control de volumen/mute nativo de Windows (siempre 100%)")
+    parser.add_argument("--no-win-volume", action="store_true", help="Ignorar control de volumen/mute nativo de Windows (siempre 100%%)")
     parser.add_argument("--audio-device", type=int, default=None, help="Indice de dispositivo Windows a capturar hacia la tablet")
     parser.add_argument("--mic-out", choices=["auto", "cable", "speaker", "none"], default="auto", help="Destino en PC para el microfono de la tablet")
     parser.add_argument("--mic-device", type=int, default=None, help="Indice de dispositivo de salida audio para microfono tablet")
@@ -2572,10 +2619,14 @@ def main():
         print("[Aviso] --codec h264 solicitado pero ffmpeg con libx264 no responde; usando MJPEG Turbo si falla.")
     match_res = not args.no_match_res
 
-    state = MonitorState(args.monitor, local_audio_enabled=not args.no_audio)
+    state = MonitorState(
+        args.monitor,
+        local_audio_enabled=not args.no_audio,
+        local_win_volume_enabled=not args.no_win_volume,
+    )
     start_live_key_listener(state)
 
-    print("-> Screendroid Host v1.1 listo. Esperando tablet por cable USB...")
+    print("-> Screendroid Host v1.1.1 listo. Esperando tablet por cable USB...")
 
     with WindowsHighResTimer(1):
         while not state.stop_requested:
@@ -2596,7 +2647,6 @@ def main():
                     session_stop,
                     args.audio_device,
                     audio_ready,
-                    sync_win_volume=not args.no_win_volume,
                 )
 
                 use_h264 = use_h264_default

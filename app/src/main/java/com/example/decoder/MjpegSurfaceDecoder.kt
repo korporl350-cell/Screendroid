@@ -38,6 +38,7 @@ class MjpegSurfaceDecoder(
     private var scaleMode: ScaleMode = ScaleMode.FIT
     private var reusableBitmap: Bitmap? = null
     private var inBitmapSupported: Boolean = Build.VERSION.SDK_INT >= 19
+    private var inBitmapFailures: Int = 0
 
     private val fastPaint = Paint().apply {
         isFilterBitmap = false
@@ -194,6 +195,7 @@ class MjpegSurfaceDecoder(
             val bmp = BitmapFactory.decodeByteArray(data, 0, length, reusableOpts)
             if (bmp != null) {
                 reusableBitmap = bmp
+                inBitmapFailures = 0
             }
             bmp
         } catch (_: IllegalArgumentException) {
@@ -201,8 +203,11 @@ class MjpegSurfaceDecoder(
             reusableBitmap?.recycle()
             reusableBitmap = null
             reusableOpts.inBitmap = null
-            if (hadExisting && Build.VERSION.SDK_INT < 19) {
-                inBitmapSupported = false
+            if (hadExisting) {
+                inBitmapFailures++
+                if (inBitmapFailures >= 2 || Build.VERSION.SDK_INT < 19) {
+                    inBitmapSupported = false
+                }
             }
             try {
                 val bmp = BitmapFactory.decodeByteArray(data, 0, length, fallbackOpts)

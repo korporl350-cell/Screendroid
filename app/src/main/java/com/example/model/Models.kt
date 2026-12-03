@@ -76,6 +76,7 @@ data class DisplaySettings(
     val udpEnabled: Boolean = true,
     val autoOpenMonitor: Boolean = true,
     val audioOutputEnabled: Boolean = true,
+    val winVolumeSyncEnabled: Boolean = true,
     val micCaptureEnabled: Boolean = false
 ) {
     companion object {
@@ -101,6 +102,7 @@ class DisplayPreferences(context: Context) {
             udpEnabled = prefs.getBoolean(KEY_UDP_ENABLED, true),
             autoOpenMonitor = prefs.getBoolean(KEY_AUTO_OPEN_MONITOR, true),
             audioOutputEnabled = prefs.getBoolean(KEY_AUDIO_OUTPUT_ENABLED, true),
+            winVolumeSyncEnabled = prefs.getBoolean(KEY_WIN_VOLUME_SYNC, true),
             micCaptureEnabled = prefs.getBoolean(KEY_MIC_CAPTURE_ENABLED, false)
         )
     }
@@ -117,6 +119,7 @@ class DisplayPreferences(context: Context) {
             .putBoolean(KEY_UDP_ENABLED, settings.udpEnabled)
             .putBoolean(KEY_AUTO_OPEN_MONITOR, settings.autoOpenMonitor)
             .putBoolean(KEY_AUDIO_OUTPUT_ENABLED, settings.audioOutputEnabled)
+            .putBoolean(KEY_WIN_VOLUME_SYNC, settings.winVolumeSyncEnabled)
             .putBoolean(KEY_MIC_CAPTURE_ENABLED, settings.micCaptureEnabled)
             .apply()
     }
@@ -133,6 +136,7 @@ class DisplayPreferences(context: Context) {
         private const val KEY_UDP_ENABLED = "udp_enabled"
         private const val KEY_AUTO_OPEN_MONITOR = "auto_open_monitor"
         private const val KEY_AUDIO_OUTPUT_ENABLED = "audio_output_enabled"
+        private const val KEY_WIN_VOLUME_SYNC = "win_volume_sync"
         private const val KEY_MIC_CAPTURE_ENABLED = "mic_capture_enabled"
     }
 }

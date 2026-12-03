@@ -159,11 +159,52 @@ class DisplayProtocolTest {
         assertEquals(44100, parsedCfg?.sampleRate)
         assertEquals(1, parsedCfg?.channels)
 
-        val ctrlPkt = DisplayProtocol.buildAudioCtrlPacket(speakerEnabled = true, micEnabled = false)
+        val ctrlPkt = DisplayProtocol.buildAudioCtrlPacket(
+            speakerEnabled = true,
+            micEnabled = false,
+            winVolumeSyncEnabled = false
+        )
         val parsedCtrl = DisplayProtocol.parseDatagram(ctrlPkt, ctrlPkt.size)!!
         assertEquals(DisplayProtocol.TYPE_AUDIO_CTRL, parsedCtrl.type)
+        assertEquals(3, parsedCtrl.length)
         assertEquals(1.toByte(), parsedCtrl.payload[0])
         assertEquals(0.toByte(), parsedCtrl.payload[1])
+        assertEquals(0.toByte(), parsedCtrl.payload[2])
+
+        val ctrlDefaultPkt = DisplayProtocol.buildAudioCtrlPacket(
+            speakerEnabled = false,
+            micEnabled = true
+        )
+        val parsedDefaultCtrl = DisplayProtocol.parseDatagram(ctrlDefaultPkt, ctrlDefaultPkt.size)!!
+        assertEquals(0.toByte(), parsedDefaultCtrl.payload[0])
+        assertEquals(1.toByte(), parsedDefaultCtrl.payload[1])
+        assertEquals(1.toByte(), parsedDefaultCtrl.payload[2])
+    }
+
+    @Test
+    fun `displaySettings enables winVolumeSync by default`() {
+        val defaults = com.example.model.DisplaySettings()
+        assertEquals(true, defaults.winVolumeSyncEnabled)
+        assertEquals(true, defaults.audioOutputEnabled)
+        assertEquals(false, defaults.micCaptureEnabled)
+    }
+
+    @Test
+    fun `parseConfig and parseAudioConfig reject invalid metadata bounds`() {
+        val badRes = ByteBuffer.allocate(6).order(ByteOrder.BIG_ENDIAN)
+            .put(2.toByte())
+            .putShort(0)
+            .putShort(800)
+            .put(60.toByte())
+            .array()
+        assertNull(DisplayProtocol.parseConfig(badRes, badRes.size))
+
+        val badAudio = ByteBuffer.allocate(6).order(ByteOrder.BIG_ENDIAN)
+            .putInt(4000) // below 8000Hz minimum
+            .put(2.toByte())
+            .put(16.toByte())
+            .array()
+        assertNull(DisplayProtocol.parseAudioConfig(badAudio, badAudio.size))
     }
 
     @Test

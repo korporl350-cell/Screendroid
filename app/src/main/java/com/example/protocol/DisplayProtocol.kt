@@ -331,10 +331,15 @@ object DisplayProtocol {
     fun buildMicPcmPacket(pcmData: ByteArray, timestampLo16: Int = 0): ByteArray =
         buildPacket(TYPE_MIC_PCM, 0, timestampLo16, pcmData)
 
-    fun buildAudioCtrlPacket(speakerEnabled: Boolean, micEnabled: Boolean): ByteArray {
+    fun buildAudioCtrlPacket(
+        speakerEnabled: Boolean,
+        micEnabled: Boolean,
+        winVolumeSyncEnabled: Boolean = true
+    ): ByteArray {
         val payload = byteArrayOf(
             if (speakerEnabled) 1 else 0,
-            if (micEnabled) 1 else 0
+            if (micEnabled) 1 else 0,
+            if (winVolumeSyncEnabled) 1 else 0
         )
         return buildPacket(TYPE_AUDIO_CTRL, 0, 0, payload)
     }

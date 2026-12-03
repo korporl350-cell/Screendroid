@@ -55,6 +55,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
 
     private lateinit var cbTouch: CheckBox
     private lateinit var cbAudioOutput: CheckBox
+    private lateinit var cbWinVolumeSync: CheckBox
     private lateinit var cbMicCapture: CheckBox
     private lateinit var cbKeepScreenOn: CheckBox
     private lateinit var rgOrientation: RadioGroup
@@ -127,6 +128,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
     override fun onResume() {
         super.onResume()
         launchedDisplayForSession = false
+        populateSettingsToViews()
         sessionManager.addListener(this)
         sessionManager.checkExistingAccessories()
     }
@@ -167,6 +169,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
 
         cbTouch = findViewById(R.id.cb_touch_backchannel)
         cbAudioOutput = findViewById(R.id.cb_audio_output)
+        cbWinVolumeSync = findViewById(R.id.cb_win_volume_sync)
         cbMicCapture = findViewById(R.id.cb_mic_capture)
         cbKeepScreenOn = findViewById(R.id.cb_keep_screen_on)
         rgOrientation = findViewById(R.id.rg_orientation)
@@ -196,6 +199,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         }
         cbTouch.isChecked = s.touchEnabled
         cbAudioOutput.isChecked = s.audioOutputEnabled
+        cbWinVolumeSync.isChecked = s.winVolumeSyncEnabled
         cbMicCapture.isChecked = s.micCaptureEnabled
         cbKeepScreenOn.isChecked = s.keepScreenOn
         if (!s.lockLandscape) {
@@ -285,6 +289,11 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         cbAudioOutput.setOnCheckedChangeListener { _, isChecked ->
             if (!updatingUi) {
                 sessionManager.updateSettings(sessionManager.getSettings().copy(audioOutputEnabled = isChecked))
+            }
+        }
+        cbWinVolumeSync.setOnCheckedChangeListener { _, isChecked ->
+            if (!updatingUi) {
+                sessionManager.updateSettings(sessionManager.getSettings().copy(winVolumeSyncEnabled = isChecked))
             }
         }
         cbMicCapture.setOnCheckedChangeListener { _, isChecked ->
