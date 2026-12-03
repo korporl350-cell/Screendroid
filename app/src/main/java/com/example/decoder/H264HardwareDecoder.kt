@@ -26,6 +26,9 @@ class H264HardwareDecoder(
     private var videoWidth: Int = 1280
     private var videoHeight: Int = 720
     private var cachedSpsPps: ByteArray? = null
+    private var cachedKeyframe: ByteArray? = null
+    private var cachedKeyframeFlags: Int = 0
+    private var cachedKeyframePtsUs: Long = 0L
     private var spsPpsSentToCodec = false
     private var released = false
 
@@ -72,7 +75,15 @@ class H264HardwareDecoder(
 
         synchronized(lock) {
             if (released) return
-            val codec = mediaCodec ?: return
+            val codec = mediaCodec
+            if (codec == null) {
+                if (!isCodecConfig && (flags and DisplayProtocol.FLAG_KEYFRAME) != 0) {
+                    cachedKeyframe = data.copyOf(length)
+                    cachedKeyframeFlags = flags
+                    cachedKeyframePtsUs = presentationTimeUs
+                }
+                return
+            }
 
             if (!spsPpsSentToCodec && !isCodecConfig) {
                 val csd = cachedSpsPps
@@ -107,6 +118,7 @@ class H264HardwareDecoder(
             released = true
             configuredSurface = null
             cachedSpsPps = null
+            cachedKeyframe = null
             releaseCodecInternal()
         }
     }
@@ -133,6 +145,12 @@ class H264HardwareDecoder(
             if (csd != null) {
                 queueBufferLocked(codec, csd, csd.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
                 spsPpsSentToCodec = true
+            }
+            val kf = cachedKeyframe
+            cachedKeyframe = null
+            if (kf != null) {
+                queueBufferLocked(codec, kf, kf.size, cachedKeyframePtsUs, 1)
+                drainOutputLocked(codec)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to initialize MediaCodec H.264 decoder", e)

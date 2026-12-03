@@ -23,12 +23,16 @@
 
 ## 📱 Vista Previa
 
-> 💡 *Espacio preparado para capturas reales de la aplicación. Coloca tus imágenes dentro de la carpeta `docs/` con los nombres indicados abajo (o cambia las rutas).*
-
+### Interfaz Android (Control y Guía Integrada)
 <p align="center">
-  <img src="docs/screenshot_main.png" width="46%" alt="Screendroid - Panel principal de conexión y ajustes" />
-  &nbsp;
-  <img src="docs/screenshot_display.png" width="46%" alt="Screendroid - Tablet funcionando como segundo monitor" />
+  <img src="docs/screenshot_main.png" width="38%" alt="Screendroid - Panel principal de conexión y modos USB" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshot_guide.png" width="38%" alt="Screendroid - Guía multiplataforma y exportador del script PC" />
+</p>
+
+### Consola del Host PC en Ejecución (50 FPS + Audio WASAPI Activo)
+<p align="center">
+  <img src="docs/console_host.png" width="90%" alt="Consola Windows PowerShell ejecutando el host a 50.0 FPS con audio WASAPI loopback activo" />
 </p>
 
 ---

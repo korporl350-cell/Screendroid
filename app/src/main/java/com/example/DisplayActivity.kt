@@ -16,6 +16,8 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
@@ -63,11 +65,12 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         sessionManager = StreamSessionManager.getInstance(this)
         val settings = sessionManager.getSettings()
 
-        if (settings.lockLandscape) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
-        }
+        applyRequestedOrientation()
         if (settings.keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
         }
 
         setContentView(R.layout.activity_display)
@@ -79,6 +82,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
     override fun onResume() {
         super.onResume()
+        applyRequestedOrientation()
         applyImmersiveMode()
         sessionManager.startListening()
         sessionManager.checkExistingAccessories()
@@ -98,6 +102,18 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         }
     }
 
+    private fun applyRequestedOrientation() {
+        val settings = sessionManager.getSettings()
+        val target = when {
+            !settings.lockLandscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            settings.reverseLandscape -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
+        if (requestedOrientation != target) {
+            requestedOrientation = target
+        }
+    }
+
     private fun bindViews() {
         displayRoot = findViewById(R.id.display_root)
         videoSurface = findViewById(R.id.video_surface)
@@ -111,11 +127,15 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         btnOsdScale = findViewById(R.id.btn_osd_toggle_scale)
 
         videoSurface.holder.addCallback(this)
-        displayRoot.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            if (displayRoot.width > 0 && displayRoot.height > 0) {
-                sessionManager.setTabletScreenSize(displayRoot.width, displayRoot.height)
+        displayRoot.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val newW = right - left
+            val newH = bottom - top
+            val oldW = oldRight - oldLeft
+            val oldH = oldBottom - oldTop
+            if (newW > 0 && newH > 0 && (newW != oldW || newH != oldH)) {
+                sessionManager.setTabletScreenSize(newW, newH)
+                displayRoot.post { updateSurfaceLayoutSize() }
             }
-            updateSurfaceLayoutSize()
         }
     }
 
@@ -300,6 +320,15 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
     @Suppress("DEPRECATION")
     private fun applyImmersiveMode() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val controller = window.insetsController
+            if (controller != null) {
+                controller.hide(WindowInsets.Type.systemBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                return
+            }
+        }
         var flags = View.SYSTEM_UI_FLAG_LOW_PROFILE or
             View.SYSTEM_UI_FLAG_FULLSCREEN or
             View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
@@ -396,6 +425,10 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         val streamingActive = status.stage == ConnectionStage.STREAMING ||
             status.codec != CodecType.NONE
         panelStandby.visibility = if (streamingActive) View.GONE else View.VISIBLE
+        val desiredSurfaceVis = if (streamingActive) View.VISIBLE else View.GONE
+        if (videoSurface.visibility != desiredSurfaceVis) {
+            videoSurface.visibility = desiredSurfaceVis
+        }
 
         val scaleMode = sessionManager.getSettings().scaleMode
         if (status.videoWidth != lastVideoWidth ||
@@ -424,10 +457,16 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
     override fun onStreamActivated() {
         panelStandby.visibility = View.GONE
+        if (videoSurface.visibility != View.VISIBLE) {
+            videoSurface.visibility = View.VISIBLE
+        }
     }
 
     override fun onStreamClosed() {
         panelStandby.visibility = View.VISIBLE
+        if (videoSurface.visibility != View.GONE) {
+            videoSurface.visibility = View.GONE
+        }
     }
 
     companion object {

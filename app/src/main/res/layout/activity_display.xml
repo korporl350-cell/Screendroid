@@ -9,7 +9,8 @@
         android:id="@+id/video_surface"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:layout_gravity="center" />
+        android:layout_gravity="center"
+        android:visibility="gone" />
 
     <!-- Standby badge shown only before first frame arrives -->
     <LinearLayout
