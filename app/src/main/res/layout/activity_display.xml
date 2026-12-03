@@ -41,6 +41,27 @@
             android:textSize="13sp" />
     </LinearLayout>
 
+    <!-- Optional Live FPS Counter Pill (non-interactive so touches pass directly through) -->
+    <TextView
+        android:id="@+id/tv_fps_overlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|left"
+        android:layout_margin="12dp"
+        android:background="@drawable/bg_fps_badge"
+        android:clickable="false"
+        android:focusable="false"
+        android:paddingLeft="10dp"
+        android:paddingTop="4dp"
+        android:paddingRight="10dp"
+        android:paddingBottom="4dp"
+        android:text="-- FPS"
+        android:textColor="@color/accent_cyan"
+        android:textSize="12sp"
+        android:textStyle="bold"
+        android:typeface="monospace"
+        android:visibility="gone" />
+
     <!-- Docked Mid-Right Translucent OSD Edge Tab (keeps 100% of screen usable) -->
     <Button
         android:id="@+id/btn_osd_toggle"
@@ -178,6 +199,20 @@
                 android:background="@drawable/bg_button_secondary"
                 android:minHeight="48dp"
                 android:text="Escala: Ajustar"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="8dp" />
+
+            <Button
+                android:id="@+id/btn_osd_toggle_fps"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_button_secondary"
+                android:minHeight="48dp"
+                android:text="Contador FPS: OFF"
                 android:textColor="@color/text_primary"
                 android:textSize="13sp" />
 

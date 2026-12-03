@@ -58,6 +58,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
     private lateinit var cbWinVolumeSync: CheckBox
     private lateinit var cbMicCapture: CheckBox
     private lateinit var cbKeepScreenOn: CheckBox
+    private lateinit var cbShowFpsCounter: CheckBox
     private lateinit var rgOrientation: RadioGroup
     private lateinit var rbOrientNormal: RadioButton
     private lateinit var rbOrientReverse: RadioButton
@@ -172,6 +173,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         cbWinVolumeSync = findViewById(R.id.cb_win_volume_sync)
         cbMicCapture = findViewById(R.id.cb_mic_capture)
         cbKeepScreenOn = findViewById(R.id.cb_keep_screen_on)
+        cbShowFpsCounter = findViewById(R.id.cb_show_fps_counter)
         rgOrientation = findViewById(R.id.rg_orientation)
         rbOrientNormal = findViewById(R.id.rb_orient_normal)
         rbOrientReverse = findViewById(R.id.rb_orient_reverse)
@@ -202,6 +204,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         cbWinVolumeSync.isChecked = s.winVolumeSyncEnabled
         cbMicCapture.isChecked = s.micCaptureEnabled
         cbKeepScreenOn.isChecked = s.keepScreenOn
+        cbShowFpsCounter.isChecked = s.showFpsCounter
         if (!s.lockLandscape) {
             rbOrientAuto.isChecked = true
         } else if (s.reverseLandscape) {
@@ -307,6 +310,11 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         cbKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
             if (!updatingUi) {
                 sessionManager.updateSettings(sessionManager.getSettings().copy(keepScreenOn = isChecked))
+            }
+        }
+        cbShowFpsCounter.setOnCheckedChangeListener { _, isChecked ->
+            if (!updatingUi) {
+                sessionManager.updateSettings(sessionManager.getSettings().copy(showFpsCounter = isChecked))
             }
         }
         rgOrientation.setOnCheckedChangeListener { _, checkedId ->

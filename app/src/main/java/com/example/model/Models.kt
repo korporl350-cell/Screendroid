@@ -77,7 +77,8 @@ data class DisplaySettings(
     val autoOpenMonitor: Boolean = true,
     val audioOutputEnabled: Boolean = true,
     val winVolumeSyncEnabled: Boolean = true,
-    val micCaptureEnabled: Boolean = false
+    val micCaptureEnabled: Boolean = false,
+    val showFpsCounter: Boolean = false
 ) {
     companion object {
         const val DEFAULT_PORT = 27183
@@ -103,7 +104,8 @@ class DisplayPreferences(context: Context) {
             autoOpenMonitor = prefs.getBoolean(KEY_AUTO_OPEN_MONITOR, true),
             audioOutputEnabled = prefs.getBoolean(KEY_AUDIO_OUTPUT_ENABLED, true),
             winVolumeSyncEnabled = prefs.getBoolean(KEY_WIN_VOLUME_SYNC, true),
-            micCaptureEnabled = prefs.getBoolean(KEY_MIC_CAPTURE_ENABLED, false)
+            micCaptureEnabled = prefs.getBoolean(KEY_MIC_CAPTURE_ENABLED, false),
+            showFpsCounter = prefs.getBoolean(KEY_SHOW_FPS_COUNTER, false)
         )
     }
 
@@ -121,6 +123,7 @@ class DisplayPreferences(context: Context) {
             .putBoolean(KEY_AUDIO_OUTPUT_ENABLED, settings.audioOutputEnabled)
             .putBoolean(KEY_WIN_VOLUME_SYNC, settings.winVolumeSyncEnabled)
             .putBoolean(KEY_MIC_CAPTURE_ENABLED, settings.micCaptureEnabled)
+            .putBoolean(KEY_SHOW_FPS_COUNTER, settings.showFpsCounter)
             .apply()
     }
 
@@ -138,5 +141,6 @@ class DisplayPreferences(context: Context) {
         private const val KEY_AUDIO_OUTPUT_ENABLED = "audio_output_enabled"
         private const val KEY_WIN_VOLUME_SYNC = "win_volume_sync"
         private const val KEY_MIC_CAPTURE_ENABLED = "mic_capture_enabled"
+        private const val KEY_SHOW_FPS_COUNTER = "show_fps_counter"
     }
 }

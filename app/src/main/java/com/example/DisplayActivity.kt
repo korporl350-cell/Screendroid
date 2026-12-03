@@ -38,6 +38,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     private lateinit var displayRoot: FrameLayout
     private lateinit var videoSurface: SurfaceView
     private lateinit var panelStandby: LinearLayout
+    private lateinit var tvFpsOverlay: TextView
     private lateinit var btnOsdToggle: Button
     private lateinit var panelOsd: ScrollView
     private lateinit var tvOsdTelemetry: TextView
@@ -46,6 +47,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     private lateinit var btnOsdMic: Button
     private lateinit var btnOsdTouch: Button
     private lateinit var btnOsdScale: Button
+    private lateinit var btnOsdFps: Button
 
     private val handler = Handler(Looper.getMainLooper())
     private var lastVideoWidth = 0
@@ -118,6 +120,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         displayRoot = findViewById(R.id.display_root)
         videoSurface = findViewById(R.id.video_surface)
         panelStandby = findViewById(R.id.panel_standby)
+        tvFpsOverlay = findViewById(R.id.tv_fps_overlay)
         btnOsdToggle = findViewById(R.id.btn_osd_toggle)
         panelOsd = findViewById(R.id.panel_osd)
         tvOsdTelemetry = findViewById(R.id.tv_osd_telemetry)
@@ -126,6 +129,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         btnOsdMic = findViewById(R.id.btn_osd_toggle_mic)
         btnOsdTouch = findViewById(R.id.btn_osd_toggle_touch)
         btnOsdScale = findViewById(R.id.btn_osd_toggle_scale)
+        btnOsdFps = findViewById(R.id.btn_osd_toggle_fps)
 
         videoSurface.holder.addCallback(this)
         displayRoot.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
@@ -277,6 +281,14 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             resetOsdAutoHide()
         }
 
+        btnOsdFps.setOnClickListener {
+            val s = sessionManager.getSettings()
+            sessionManager.updateSettings(s.copy(showFpsCounter = !s.showFpsCounter))
+            updateOsdButtons()
+            updateFpsOverlay(sessionManager.getStatus())
+            resetOsdAutoHide()
+        }
+
         findViewById<Button>(R.id.btn_osd_settings).setOnClickListener {
             hideOsdMenu(animate = false)
             val intent = Intent(this, MainActivity::class.java).apply {
@@ -369,6 +381,31 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         btnOsdMic.text = if (s.micCaptureEnabled) "Micrófono: ON" else "Micrófono: OFF"
         btnOsdTouch.text = if (s.touchEnabled) "Control táctil: ON" else "Control táctil: OFF"
         btnOsdScale.text = if (s.scaleMode == ScaleMode.FIT) "Escala: Ajustar" else "Escala: Llenar"
+        btnOsdFps.text = if (s.showFpsCounter) "Contador FPS: ON" else "Contador FPS: OFF"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun updateFpsOverlay(status: ConnectionStatus) {
+        val show = sessionManager.getSettings().showFpsCounter &&
+            (status.stage == ConnectionStage.STREAMING || status.codec != CodecType.NONE)
+        if (!show) {
+            if (tvFpsOverlay.visibility != View.GONE) {
+                tvFpsOverlay.visibility = View.GONE
+            }
+            return
+        }
+        if (tvFpsOverlay.visibility != View.VISIBLE) {
+            tvFpsOverlay.visibility = View.VISIBLE
+        }
+        val fps = status.fps
+        val latencyTxt = if (status.latencyMs > 0) " · ${status.latencyMs} ms" else ""
+        tvFpsOverlay.text = "${fps} FPS$latencyTxt"
+        val colorRes = when {
+            fps >= 45 -> R.color.status_green
+            fps >= 25 -> R.color.accent_cyan
+            else -> R.color.status_amber
+        }
+        tvFpsOverlay.setTextColor(resources.getColor(colorRes))
     }
 
     override fun onRequestPermissionsResult(
@@ -527,6 +564,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             "Bitrate: ${status.bitrateKbps} kbps\n" +
             "Audio PC: $audioOut · Mic: $micState"
         updateOsdButtons()
+        updateFpsOverlay(status)
     }
 
     override fun onStreamActivated() {
@@ -534,12 +572,16 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         if (videoSurface.visibility != View.VISIBLE) {
             videoSurface.visibility = View.VISIBLE
         }
+        updateFpsOverlay(sessionManager.getStatus())
     }
 
     override fun onStreamClosed() {
         panelStandby.visibility = View.VISIBLE
         if (videoSurface.visibility != View.GONE) {
             videoSurface.visibility = View.GONE
+        }
+        if (tvFpsOverlay.visibility != View.GONE) {
+            tvFpsOverlay.visibility = View.GONE
         }
     }
 

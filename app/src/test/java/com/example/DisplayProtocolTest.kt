@@ -187,6 +187,7 @@ class DisplayProtocolTest {
         assertEquals(true, defaults.winVolumeSyncEnabled)
         assertEquals(true, defaults.audioOutputEnabled)
         assertEquals(false, defaults.micCaptureEnabled)
+        assertEquals(false, defaults.showFpsCounter)
     }
 
     @Test

@@ -573,6 +573,15 @@
                     </RadioGroup>
 
                     <CheckBox
+                        android:id="@+id/cb_show_fps_counter"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:text="@string/label_show_fps_counter"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+
+                    <CheckBox
                         android:id="@+id/cb_udp_enabled"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"

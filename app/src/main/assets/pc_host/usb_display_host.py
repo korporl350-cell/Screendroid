@@ -266,6 +266,18 @@ def paint_cursor_on_pil_rgb(img, cx: int, cy: int, pressed: bool, scale: int = 1
                         px_map[px, py] = rgb
 
 
+def compute_cursor_scale(src_w: int, target_w: int, pre_resize: bool = False) -> int:
+    """Keeps cursor crisp and compact (~12x17px at tablet view scale) instead of bloating to 2x at 1080p."""
+    eff_target_w = max(1, target_w)
+    if eff_target_w >= 2560:
+        return 2
+    if pre_resize:
+        ratio = src_w / float(eff_target_w)
+        if ratio >= 1.85:
+            return 2
+    return 1
+
+
 def paint_cursor_on_bgr_numpy(arr, cx: int, cy: int, pressed: bool, scale: int = 1):
     """Paints arrow cursor onto an HxWx3+ BGR NumPy view in <0.05ms."""
     h, w = arr.shape[:2]
@@ -599,6 +611,8 @@ class TouchInjector:
         self.rect = dict(monitor_rect)
         self.mouse = None
         self.button = None
+        self._last_pos = None
+        self._use_win_cursor_pos = (sys.platform == "win32")
         try:
             from pynput.mouse import Button, Controller
             self.mouse = Controller()
@@ -610,8 +624,21 @@ class TouchInjector:
         with self.lock:
             self.rect = dict(monitor_rect)
 
+    def _move_cursor(self, x: int, y: int, force: bool = False):
+        if not force and self._last_pos == (x, y):
+            return
+        self._last_pos = (x, y)
+        if self._use_win_cursor_pos:
+            try:
+                if ctypes.windll.user32.SetCursorPos(int(x), int(y)):
+                    return
+            except Exception:
+                pass
+        if self.mouse is not None:
+            self.mouse.position = (x, y)
+
     def handle_touch(self, payload: bytes):
-        if not self.mouse or len(payload) < 8:
+        if (not self.mouse and not self._use_win_cursor_pos) or len(payload) < 8:
             return
         try:
             action, _pid, x_u16, y_u16, extra = struct.unpack(">BBHHh", payload[:8])
@@ -621,7 +648,9 @@ class TouchInjector:
             max_y_off = max(0, rect["height"] - 1)
             x = int(round(rect["left"] + (x_u16 / 65535.0) * max_x_off))
             y = int(round(rect["top"] + (y_u16 / 65535.0) * max_y_off))
-            self.mouse.position = (x, y)
+            self._move_cursor(x, y, force=(action != TOUCH_MOVE))
+            if self.mouse is None or self.button is None:
+                return
             if action == TOUCH_DOWN:
                 self.mouse.press(self.button.left)
             elif action == TOUCH_UP:
@@ -1864,10 +1893,207 @@ def build_fast_jpeg_backend():
     return ("pillow", None, None, turbo_note)
 
 
+class _CapturedFrame:
+    __slots__ = ("bgra", "size")
+
+    def __init__(self, bgra, size: tuple):
+        self.bgra = bgra
+        self.size = size
+
+
+class WindowsFastGdiCapturer:
+    """
+    Zero-flicker Windows GDI BitBlt capturer using SRCCOPY only (omits CAPTUREBLT so
+    the desktop hardware mouse cursor on Monitor 1 never blinks at 60 FPS) and reuses
+    one DIBSection per monitor resolution. Safe no-op/fallback on non-Windows.
+    """
+
+    SRCCOPY = 0x00CC0020
+
+    def __init__(self):
+        self.enabled = (sys.platform == "win32")
+        self._user32 = None
+        self._gdi32 = None
+        self._srcdc = None
+        self._memdc = None
+        self._hbmp = None
+        self._old_obj = None
+        self._bits_ptr = None
+        self._buf_size = 0
+        self._w = 0
+        self._h = 0
+        self._fail_streak = 0
+        if self.enabled:
+            self._setup_api()
+
+    def _setup_api(self):
+        try:
+            class _BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", wintypes.DWORD),
+                    ("biWidth", ctypes.c_long),
+                    ("biHeight", ctypes.c_long),
+                    ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", ctypes.c_long),
+                    ("biYPelsPerMeter", ctypes.c_long),
+                    ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD),
+                ]
+
+            self._bmi_cls = _BITMAPINFOHEADER
+            self._user32 = ctypes.windll.user32
+            self._gdi32 = ctypes.windll.gdi32
+            self._user32.GetDC.argtypes = [ctypes.c_void_p]
+            self._user32.GetDC.restype = ctypes.c_void_p
+            self._user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self._user32.ReleaseDC.restype = ctypes.c_int
+            self._gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+            self._gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+            self._gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+            self._gdi32.DeleteDC.restype = wintypes.BOOL
+            self._gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self._gdi32.SelectObject.restype = ctypes.c_void_p
+            self._gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+            self._gdi32.DeleteObject.restype = wintypes.BOOL
+            self._gdi32.CreateDIBSection.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_BITMAPINFOHEADER),
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            self._gdi32.CreateDIBSection.restype = ctypes.c_void_p
+            self._gdi32.BitBlt.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+            ]
+            self._gdi32.BitBlt.restype = wintypes.BOOL
+        except Exception:
+            self.enabled = False
+
+    def _ensure_surface(self, w: int, h: int) -> bool:
+        if not self.enabled or w <= 0 or h <= 0:
+            return False
+        if self._srcdc is None:
+            self._srcdc = self._user32.GetDC(None)
+            if not self._srcdc:
+                self._srcdc = None
+                return False
+        if self._memdc is None:
+            self._memdc = self._gdi32.CreateCompatibleDC(self._srcdc)
+            if not self._memdc:
+                self._memdc = None
+                return False
+        if self._hbmp is not None and self._w == w and self._h == h and self._bits_ptr:
+            return True
+
+        self._release_bitmap()
+        bmi = self._bmi_cls()
+        bmi.biSize = ctypes.sizeof(self._bmi_cls)
+        bmi.biWidth = w
+        bmi.biHeight = -h  # Top-down BGRA
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+        bmi.biSizeImage = w * h * 4
+
+        bits_ptr = ctypes.c_void_p()
+        hbmp = self._gdi32.CreateDIBSection(
+            self._memdc, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0
+        )
+        if not hbmp or not bits_ptr.value:
+            if hbmp:
+                self._gdi32.DeleteObject(hbmp)
+            return False
+
+        self._old_obj = self._gdi32.SelectObject(self._memdc, hbmp)
+        self._hbmp = hbmp
+        self._bits_ptr = bits_ptr.value
+        self._buf_size = w * h * 4
+        self._w = w
+        self._h = h
+        return True
+
+    def _release_bitmap(self):
+        if self._memdc is not None and self._old_obj is not None:
+            try:
+                self._gdi32.SelectObject(self._memdc, self._old_obj)
+            except Exception:
+                pass
+            self._old_obj = None
+        if self._hbmp is not None:
+            try:
+                self._gdi32.DeleteObject(self._hbmp)
+            except Exception:
+                pass
+            self._hbmp = None
+        self._bits_ptr = None
+        self._buf_size = 0
+        self._w = 0
+        self._h = 0
+
+    def grab(self, rect: dict):
+        if not self.enabled:
+            return None
+        w = int(rect["width"])
+        h = int(rect["height"])
+        left = int(rect["left"])
+        top = int(rect["top"])
+        if not self._ensure_surface(w, h):
+            return None
+        ok = self._gdi32.BitBlt(
+            self._memdc, 0, 0, w, h, self._srcdc, left, top, self.SRCCOPY
+        )
+        if not ok:
+            self._fail_streak += 1
+            self.reset()
+            if self._fail_streak >= 5:
+                self.enabled = False
+            return None
+        self._fail_streak = 0
+        raw_bytes = ctypes.string_at(self._bits_ptr, self._buf_size)
+        return _CapturedFrame(raw_bytes, (w, h))
+
+    def reset(self):
+        self._release_bitmap()
+        if self._memdc is not None and self._gdi32 is not None:
+            try:
+                self._gdi32.DeleteDC(self._memdc)
+            except Exception:
+                pass
+            self._memdc = None
+        if self._srcdc is not None and self._user32 is not None:
+            try:
+                self._user32.ReleaseDC(None, self._srcdc)
+            except Exception:
+                pass
+            self._srcdc = None
+
+    def close(self):
+        self.reset()
+
+
 def create_mss(mss_mod):
-    """Creates an MSS capture instance without triggering mss 10+ deprecation warnings."""
+    """Creates an MSS capture instance without deprecation warnings and without CAPTUREBLT flicker."""
+    if sys.platform == "win32":
+        try:
+            import mss.windows as _mss_win
+            if hasattr(_mss_win, "CAPTUREBLT"):
+                _mss_win.CAPTUREBLT = 0
+        except Exception:
+            pass
     cls = getattr(mss_mod, "MSS", None)
-    return cls() if cls is not None else mss_mod.mss()
+    sct = cls() if cls is not None else mss_mod.mss()
+    if sys.platform == "win32" and hasattr(sct, "with_cursor"):
+        try:
+            sct.with_cursor = False
+        except Exception:
+            pass
+    return sct
 
 
 def print_startup_banner():
@@ -1995,7 +2221,11 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
     def _is_stopped() -> bool:
         return state.stop_requested or (stop_event is not None and stop_event.is_set())
 
-    def _grab_with_recovery(sct_cur, monitor_rect_cur, desired_idx):
+    def _grab_with_recovery(sct_cur, gdi_cap, monitor_rect_cur, desired_idx):
+        if gdi_cap is not None and gdi_cap.enabled:
+            fast_shot = gdi_cap.grab(monitor_rect_cur)
+            if fast_shot is not None:
+                return sct_cur, monitor_rect_cur, fast_shot
         for attempt in range(5):
             try:
                 return sct_cur, monitor_rect_cur, sct_cur.grab(monitor_rect_cur)
@@ -2014,6 +2244,7 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
     def capture_loop():
         saved_win_mode = None
         sct = None
+        gdi_cap = WindowsFastGdiCapturer() if sys.platform == "win32" else None
         seq = 0
         try:
             sct = create_mss(mss)
@@ -2064,7 +2295,7 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                     _send_ctrl(transport, pack_config(2, target_w, target_h, fps))
                     next_frame_t = time.perf_counter()
 
-                sct, monitor_rect, shot = _grab_with_recovery(sct, monitor_rect, active_idx)
+                sct, monitor_rect, shot = _grab_with_recovery(sct, gdi_cap, monitor_rect, active_idx)
                 cursor = get_cursor_in_monitor(monitor_rect)
                 seq += 1
                 raw_mailbox.put((seq, shot.bgra, shot.size, monitor_rect["width"], monitor_rect["height"], target_w, target_h, active_idx, cursor))
@@ -2079,6 +2310,8 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
         except Exception as exc:
             capture_err[0] = exc
         finally:
+            if gdi_cap is not None:
+                gdi_cap.close()
             if sct is not None:
                 try:
                     sct.close()
@@ -2113,7 +2346,7 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                     if not need_resize:
                         if cursor is not None:
                             buf = raw_buf if isinstance(raw_buf, bytearray) else bytearray(raw_buf)
-                            c_scale = 2 if src_w >= 1600 else 1
+                            c_scale = compute_cursor_scale(src_w, target_w, pre_resize=False)
                             paint_cursor_on_bgra(buf, src_w, src_h, cursor[0], cursor[1], cursor[2], c_scale)
                         else:
                             buf = raw_buf if isinstance(raw_buf, (bytes, bytearray)) else bytes(raw_buf)
@@ -2129,7 +2362,8 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                         if cursor is not None:
                             cx = int(cursor[0] * (target_w / float(max(1, src_w))))
                             cy = int(cursor[1] * (target_h / float(max(1, src_h))))
-                            paint_cursor_on_bgr_numpy(resized, cx, cy, cursor[2], 1)
+                            c_scale = compute_cursor_scale(src_w, target_w, pre_resize=False)
+                            paint_cursor_on_bgr_numpy(resized, cx, cy, cursor[2], c_scale)
                         jpeg_bytes = tj.encode(
                             resized,
                             quality=quality,
@@ -2142,7 +2376,8 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                         if cursor is not None:
                             cx = int(cursor[0] * (target_w / float(max(1, src_w))))
                             cy = int(cursor[1] * (target_h / float(max(1, src_h))))
-                            paint_cursor_on_pil_rgb(img, cx, cy, cursor[2], 1)
+                            c_scale = compute_cursor_scale(src_w, target_w, pre_resize=False)
+                            paint_cursor_on_pil_rgb(img, cx, cy, cursor[2], c_scale)
                         if _np is not None:
                             jpeg_bytes = tj.encode(
                                 _np.asarray(img),
@@ -2165,7 +2400,8 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                     if cursor is not None:
                         cx = int(cursor[0] * (target_w / float(max(1, src_w))))
                         cy = int(cursor[1] * (target_h / float(max(1, src_h))))
-                        paint_cursor_on_bgr_numpy(arr, cx, cy, cursor[2], 1)
+                        c_scale = compute_cursor_scale(src_w, target_w, pre_resize=False)
+                        paint_cursor_on_bgr_numpy(arr, cx, cy, cursor[2], c_scale)
                     ok, enc = cv2.imencode(".jpg", arr[:, :, :3], [int(cv2.IMWRITE_JPEG_QUALITY), quality])
                     if not ok:
                         continue
@@ -2179,7 +2415,8 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                     if cursor is not None:
                         cx = int(cursor[0] * (target_w / float(max(1, src_w))))
                         cy = int(cursor[1] * (target_h / float(max(1, src_h))))
-                        paint_cursor_on_pil_rgb(img, cx, cy, cursor[2], 1)
+                        c_scale = compute_cursor_scale(src_w, target_w, pre_resize=False)
+                        paint_cursor_on_pil_rgb(img, cx, cy, cursor[2], c_scale)
                     local_buf.seek(0)
                     local_buf.truncate(0)
                     img.save(local_buf, format="JPEG", quality=quality, subsampling=2, optimize=False)
@@ -2344,6 +2581,7 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
         def grab_frames():
             interval = 1.0 / max(1, fps)
             sct_feed = create_mss(mss)
+            gdi_cap = WindowsFastGdiCapturer() if sys.platform == "win32" else None
             cur_rect = dict(monitor_rect)
             next_frame_t = time.perf_counter()
             fail_streak = 0
@@ -2354,27 +2592,31 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                     if state.get_index() != active_idx or tab_changed or rescan:
                         reconfigure_requested[0] = True
                         break
-                    try:
-                        shot = sct_feed.grab(cur_rect)
-                        fail_streak = 0
-                    except Exception:
-                        fail_streak += 1
-                        if fail_streak >= 5 or _is_stopped():
-                            break
-                        time.sleep(0.12)
+                    shot = gdi_cap.grab(cur_rect) if (gdi_cap is not None and gdi_cap.enabled) else None
+                    if shot is None:
                         try:
-                            sct_feed.close()
+                            shot = sct_feed.grab(cur_rect)
+                            fail_streak = 0
                         except Exception:
-                            pass
-                        sct_feed = create_mss(mss)
-                        _, cur_rect, _ = resolve_active_monitor(sct_feed, active_idx)
-                        continue
+                            fail_streak += 1
+                            if fail_streak >= 5 or _is_stopped():
+                                break
+                            time.sleep(0.12)
+                            try:
+                                sct_feed.close()
+                            except Exception:
+                                pass
+                            sct_feed = create_mss(mss)
+                            _, cur_rect, _ = resolve_active_monitor(sct_feed, active_idx)
+                            continue
+                    else:
+                        fail_streak = 0
 
                     cursor = get_cursor_in_monitor(cur_rect)
                     frame_bytes = shot.bgra
                     if cursor is not None:
                         buf_arr = frame_bytes if isinstance(frame_bytes, bytearray) else bytearray(frame_bytes)
-                        scale = 2 if cur_rect["width"] >= 1600 else 1
+                        scale = compute_cursor_scale(cur_rect["width"], target_w, pre_resize=True)
                         paint_cursor_on_bgra(buf_arr, cur_rect["width"], cur_rect["height"], cursor[0], cursor[1], cursor[2], scale)
                         frame_bytes = buf_arr
                     feed_box.put(frame_bytes)
@@ -2387,6 +2629,8 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                     elif sleep_for < -interval * 2.0:
                         next_frame_t = now
             finally:
+                if gdi_cap is not None:
+                    gdi_cap.close()
                 try:
                     sct_feed.close()
                 except Exception:

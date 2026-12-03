@@ -42,6 +42,7 @@
     <string name="label_win_volume_sync">Sincronizar volumen y silencio nativo de Windows</string>
     <string name="label_mic_capture">Capturar micrófono de la tablet hacia el PC</string>
     <string name="label_keep_screen_on">Mantener pantalla siempre encendida</string>
+    <string name="label_show_fps_counter">Mostrar contador de FPS en pantalla</string>
     <string name="label_udp_mode">Habilitar receptor UDP de baja latencia</string>
     <string name="label_auto_open_monitor">Abrir pantalla monitor automáticamente al iniciar</string>
     <string name="btn_osd_settings">Ajustes USB y Guía PC</string>
