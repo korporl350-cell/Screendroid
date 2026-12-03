@@ -60,37 +60,39 @@ En lugar de depender del Wi-Fi (que añade latencia y cortes), transmite directa
 
 ### Historial de Versiones
 
-| Versión | Estado | Fecha | Android Mínimo | Novedades Principales | Archivo |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **v1.0** | Estable | Diciembre 2026 | Android 4.1 (API 16) | Lanzamiento oficial **Screendroid** por **KorCore Sym**: Video Turbo Multi-Hilo (MJPEG / H.264), audio bidireccional WASAPI + micrófono, cursor en pantalla secundaria, control táctil y giro 180° (`Reverse Landscape`). | [Descargar APK](https://github.com/korporl350-cell/Screendroid/raw/main/releases/Screendroid-v1.0.apk) |
+| Versión | Estado | Fecha | Compatibilidad | Novedades Principales | Descarga |
+| :---: | :---: | :---: | :---: | :--- | :---: |
+| **v1.0** | ![Estable](https://img.shields.io/badge/Estado-Estable-2EA44F?style=flat-square) | Dic 2026 | ![API 16+](https://img.shields.io/badge/Android-4.1%2B%20(API%2016)-3DDC84?style=flat-square&logo=android&logoColor=white) | • Lanzamiento oficial **Screendroid** por **KorCore Sym**<br/>• Video Turbo Multi-Hilo (`MJPEG` / `H.264`) a 30–60 FPS<br/>• Audio bidireccional WASAPI Loopback + Micrófono<br/>• Cursor real en Monitor 2 + Control táctil<br/>• Giro 180° (`Reverse Landscape`) por defecto | [![Descargar APK](https://img.shields.io/badge/Descargar-APK_v1.0-00E5FF?style=for-the-badge&logo=android&logoColor=black)](releases/Screendroid-v1.0.apk?raw=1) |
 
-### Matriz de Modos de Conexión y Códecs
+### Matriz de Modos de Conexión
 
-| Método de Transporte | Velocidad / Latencia | Requisitos en Tablet | Ideal para... |
+| Transporte USB | Velocidad / Latencia | Requisito en Tablet | Recomendado para... |
+| :--- | :---: | :--- | :--- |
+| **ADB Forward** (`--mode adb`) | ![Ultra Baja](https://img.shields.io/badge/Latencia-Ultra_Baja-00C853?style=flat-square) | Activar *Depuración USB* | **Uso diario en Windows / Linux / macOS** (tablets Android 4.1/4.2+) |
+| **USB Tethering / RNDIS** (`--mode tcp` / `udp`) | ![Muy Alta](https://img.shields.io/badge/Velocidad-Muy_Alta-00B0FF?style=flat-square) | Activar *Anclaje USB* | Evitar drivers ADB usando red directa por cable |
+| **USB AOA** (`--mode aoa`) | ![Directo USB](https://img.shields.io/badge/Bus-USB_Directo-AA00FF?style=flat-square) | Ninguno (auto-apertura) | Conexión plug-and-play con `libusb` / `pyusb` |
+
+### Comparativa de Códecs de Video
+
+| Códec | Motor PC / Android | Ventaja Principal | Cuándo Elegirlo |
 | :--- | :--- | :--- | :--- |
-| **ADB Forward (`--mode adb`)** | Muy alta / Ultra baja | Activar *Depuración USB* | **Uso diario en Windows / Linux / macOS** (especialmente tablets Android 4.1/4.2). |
-| **USB Tethering / RNDIS (`--mode tcp` / `udp`)** | Muy alta | Activar *Anclaje USB* en Ajustes | Evitar drivers ADB o aprovechar red directa por cable. |
-| **USB AOA (`--mode aoa`)** | Directo por bus USB | Ninguno en tablet (auto-apertura) | Conexión plug-and-play si tu equipo tiene `libusb` / `pyusb`. |
-
-| Códec de Video | Ventaja Principal | Cuándo elegirlo |
-| :--- | :--- | :--- |
-| **MJPEG Turbo (`PyTurboJPEG`)** | Mínima latencia de entrada y máxima fluidez por USB | Tablets Android 4.1/4.2 o CPU/GPU modestas (recomendado con `PyTurboJPEG`). |
-| **H.264 (`MediaCodec` + `ffmpeg`)** | Menor ancho de banda USB en resoluciones altas | Equipos modernos o cables USB con ancho de banda limitado. |
+| **MJPEG Turbo** | `PyTurboJPEG` SIMD / `BitmapFactory` | Mínima latencia de entrada y máxima fluidez | Tablets Android 4.1/4.2 o CPU/GPU modestas *(recomendado)* |
+| **H.264 Hardware** | `ffmpeg` / `MediaCodec` | Menor ancho de banda USB en alta resolución | Tablets modernas o cables USB con ancho de banda limitado |
 
 ---
 
 ## Descargas
 
-Todos los archivos necesarios están alojados directamente en este repositorio para descarga inmediata sin enlaces rotos:
+Todos los archivos están incluidos dentro del repositorio para descarga directa en un clic (sin enlaces caídos):
 
-| Recurso | Descripción | Enlace Directo |
-| :--- | :--- | :--- |
-| **Aplicación Android (`Screendroid-v1.0.apk`)** | Instalador APK compatible desde Android 4.1 hasta Android 16. | **[Descargar APK (Directo)](https://github.com/korporl350-cell/Screendroid/raw/main/releases/Screendroid-v1.0.apk)** · [Ver archivo](releases/Screendroid-v1.0.apk) |
-| **Script Host PC (`usb_display_host.py`)** | Servidor transmisor de video, cursor, audio y tacto en Python. | **[Descargar `.py` (Directo)](https://github.com/korporl350-cell/Screendroid/raw/main/app/src/main/assets/pc_host/usb_display_host.py)** · [Ver código](app/src/main/assets/pc_host/usb_display_host.py) |
-| **Código Fuente Android (`app/`)** | Proyecto completo en Kotlin + Gradle listo para Android Studio. | **[Explorar Código Fuente](app)** |
-| **Repositorio y Releases** | Código fuente completo y lanzamientos en GitHub. | **[Ir a `korporl350-cell/Screendroid`](https://github.com/korporl350-cell/Screendroid)** · [Ver `releases/`](releases) |
+| Recurso | Descripción | Descarga Directa | Explorar |
+| :--- | :--- | :---: | :---: |
+| **App Android (`Screendroid-v1.0.apk`)** | Instalador universal compatible desde Android 4.1 hasta Android 16 | [![Descargar APK](https://img.shields.io/badge/Descargar-APK_v1.0-00E5FF?style=for-the-badge&logo=android&logoColor=black)](releases/Screendroid-v1.0.apk?raw=1) | [Ver archivo](releases/Screendroid-v1.0.apk) |
+| **Script Host PC (`usb_display_host.py`)** | Servidor transmisor de video, cursor, audio y tacto en Python | [![Descargar .PY](https://img.shields.io/badge/Descargar-Script_.PY-3776AB?style=for-the-badge&logo=python&logoColor=white)](app/src/main/assets/pc_host/usb_display_host.py?raw=1) | [Ver código](app/src/main/assets/pc_host/usb_display_host.py) |
+| **Código Fuente (`app/`)** | Proyecto completo en Kotlin + Gradle listo para Android Studio | [![Código Fuente](https://img.shields.io/badge/Explorar-Código_Fuente-24292E?style=for-the-badge&logo=github&logoColor=white)](app) | [Repositorio](https://github.com/korporl350-cell/Screendroid) |
+| **Sección de Releases** | Página oficial de versiones publicadas en GitHub | [![Releases](https://img.shields.io/badge/GitHub-Releases-6E5494?style=for-the-badge&logo=github&logoColor=white)](https://github.com/korporl350-cell/Screendroid/releases) | [Carpeta `releases/`](releases) |
 
-> **Tip**: También puedes extraer el script directamente desde dentro de la app entrando a **Screendroid ➔ Guía y Script PC ➔ Exportar / Compartir `.py`**.
+> **Tip**: También puedes exportar el script directamente desde la app entrando a **Screendroid ➔ Guía y Script PC ➔ Exportar / Compartir `.py`**.
 
 ---
 
@@ -124,7 +126,7 @@ Sigue esta guía en orden para dejar **Screendroid** funcionando en menos de 5 m
 
 ### Paso 2: Instala y Configura Screendroid en tu Tablet
 
-1. Descarga **[Screendroid-v1.0.apk](https://github.com/korporl350-cell/Screendroid/raw/main/releases/Screendroid-v1.0.apk)** e instálalo en tu tablet (habilita *"Orígenes desconocidos"* si es la primera vez).
+1. Descarga **[Screendroid-v1.0.apk](releases/Screendroid-v1.0.apk?raw=1)** e instálalo en tu tablet (habilita *"Orígenes desconocidos"* si es la primera vez).
 2. En tu tablet, ve a **Ajustes ➔ Acerca de la tablet** y pulsa 7 veces sobre **Número de compilación** para activar las **Opciones de desarrollador**.
 3. Entra a **Opciones de desarrollador** y activa **Depuración USB**.
 4. Abre **Screendroid** y verifica tus ajustes iniciales:
@@ -137,7 +139,7 @@ Sigue esta guía en orden para dejar **Screendroid** funcionando en menos de 5 m
 ### Paso 3: Conecta el Cable USB e Inicia la Transmisión
 
 1. Conecta la tablet al PC con un cable USB de datos.
-2. Descarga **[`usb_display_host.py`](https://github.com/korporl350-cell/Screendroid/raw/main/app/src/main/assets/pc_host/usb_display_host.py)** y ejecuta en tu terminal:
+2. Descarga **[`usb_display_host.py`](app/src/main/assets/pc_host/usb_display_host.py?raw=1)** y ejecuta en tu terminal:
    ```bash
    python usb_display_host.py --mode adb
    ```
