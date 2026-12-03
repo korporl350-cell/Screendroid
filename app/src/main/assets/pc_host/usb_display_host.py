@@ -23,6 +23,7 @@ Opcionales maxima velocidad:
 
 import argparse
 import array
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import io
@@ -95,6 +96,31 @@ def enable_windows_dpi_awareness():
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+class WindowsHighResTimer:
+    """Enables 1ms sleep precision on Windows (fixes ~15.6ms default tick jitter at 60 FPS)."""
+
+    def __init__(self, period_ms: int = 1):
+        self.period_ms = period_ms
+        self.active = False
+
+    def __enter__(self):
+        if sys.platform == "win32":
+            try:
+                if ctypes.windll.winmm.timeBeginPeriod(self.period_ms) == 0:
+                    self.active = True
+            except Exception:
+                pass
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.active and sys.platform == "win32":
+            try:
+                ctypes.windll.winmm.timeEndPeriod(self.period_ms)
+            except Exception:
+                pass
+            self.active = False
 
 
 # --- Windows Cursor & Display Mode Helpers ---
@@ -392,14 +418,24 @@ def compute_target_size(src_w: int, src_h: int, max_w: int, max_h: int) -> tuple
 
 
 def parse_resolution(res_str: str) -> tuple:
-    if res_str.lower() in ("native", "nativa", "full"):
+    val = (res_str or "").strip().lower()
+    if val in ("native", "nativa", "full"):
         return (0, 0)
-    if res_str.lower() in ("auto", "tablet"):
+    if val in ("auto", "tablet", ""):
         return (-1, -1)
-    parts = res_str.lower().split("x")
+    parts = val.split("x")
     if len(parts) != 2:
+        print(f"[Aviso] Resolucion '{res_str}' invalida; usando 'auto'.")
         return (-1, -1)
-    return (int(parts[0]), int(parts[1]))
+    try:
+        w = int(parts[0].strip())
+        h = int(parts[1].strip())
+        if w <= 0 or h <= 0:
+            raise ValueError("dimensiones <= 0")
+        return (w, h)
+    except ValueError:
+        print(f"[Aviso] Resolucion '{res_str}' invalida; usando 'auto'.")
+        return (-1, -1)
 
 
 class MonitorState:
@@ -536,7 +572,8 @@ def start_live_key_listener(state: MonitorState):
 
 class TouchInjector:
     def __init__(self, monitor_rect: dict):
-        self.rect = monitor_rect
+        self.lock = threading.Lock()
+        self.rect = dict(monitor_rect)
         self.mouse = None
         self.button = None
         try:
@@ -547,28 +584,38 @@ class TouchInjector:
             pass
 
     def update_rect(self, monitor_rect: dict):
-        self.rect = monitor_rect
+        with self.lock:
+            self.rect = dict(monitor_rect)
 
     def handle_touch(self, payload: bytes):
         if not self.mouse or len(payload) < 8:
             return
-        action, _pid, x_u16, y_u16, extra = struct.unpack(">BBHHh", payload[:8])
-        x = int(self.rect["left"] + (x_u16 / 65535.0) * self.rect["width"])
-        y = int(self.rect["top"] + (y_u16 / 65535.0) * self.rect["height"])
-        self.mouse.position = (x, y)
-        if action == TOUCH_DOWN:
-            self.mouse.press(self.button.left)
-        elif action == TOUCH_UP:
-            self.mouse.release(self.button.left)
-        elif action == TOUCH_RIGHT_CLICK:
-            self.mouse.click(self.button.right, 1)
-        elif action == TOUCH_SCROLL and extra != 0:
-            self.mouse.scroll(0, -1 if extra > 0 else 1)
+        try:
+            action, _pid, x_u16, y_u16, extra = struct.unpack(">BBHHh", payload[:8])
+            with self.lock:
+                rect = self.rect
+            max_x_off = max(0, rect["width"] - 1)
+            max_y_off = max(0, rect["height"] - 1)
+            x = int(round(rect["left"] + (x_u16 / 65535.0) * max_x_off))
+            y = int(round(rect["top"] + (y_u16 / 65535.0) * max_y_off))
+            self.mouse.position = (x, y)
+            if action == TOUCH_DOWN:
+                self.mouse.press(self.button.left)
+            elif action == TOUCH_UP:
+                self.mouse.release(self.button.left)
+            elif action == TOUCH_RIGHT_CLICK:
+                self.mouse.click(self.button.right, 1)
+            elif action == TOUCH_SCROLL and extra != 0:
+                self.mouse.scroll(0, -1 if extra > 0 else 1)
+        except Exception:
+            pass
 
 
 class TcpTransport:
     def __init__(self, host: str, port: int):
         self.sock = socket.create_connection((host, port), timeout=5)
+        # Keep bounded recv timeout so idle periods don't kill recv_loop and shutdown stays responsive
+        self.sock.settimeout(2.0)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
@@ -580,16 +627,25 @@ class TcpTransport:
         with self.lock:
             self.sock.sendall(data)
 
-    def recv_exact(self, n: int) -> bytes:
+    def recv_exact(self, n: int, stop_event: threading.Event = None) -> bytes:
         buf = bytearray()
         while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
+            if stop_event is not None and stop_event.is_set():
+                raise EOFError("Sesion detenida")
+            try:
+                chunk = self.sock.recv(n - len(buf))
+            except socket.timeout:
+                continue
             if not chunk:
                 raise EOFError("Socket cerrado")
             buf.extend(chunk)
         return bytes(buf)
 
     def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
         try:
             self.sock.close()
         except Exception:
@@ -600,13 +656,18 @@ class UdpTransport:
     def __init__(self, host: str, port: int):
         self.addr = (host, port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.lock = threading.Lock()
 
     def send(self, data: bytes):
         if len(data) <= 65000:
-            self.sock.sendto(data, self.addr)
+            with self.lock:
+                self.sock.sendto(data, self.addr)
 
     def close(self):
-        self.sock.close()
+        try:
+            self.sock.close()
+        except Exception:
+            pass
 
 
 class AoaTransport:
@@ -619,6 +680,13 @@ class AoaTransport:
         self.usb_core = usb.core
         self.usb_util = usb.util
         dev = self._find_or_switch_device()
+        self.dev = dev
+        if sys.platform != "win32":
+            try:
+                if dev.is_kernel_driver_active(0):
+                    dev.detach_kernel_driver(0)
+            except Exception:
+                pass
         cfg = dev.get_active_configuration()
         intf = cfg[(0, 0)]
         self.ep_out = usb.util.find_descriptor(
@@ -627,7 +695,9 @@ class AoaTransport:
         self.ep_in = usb.util.find_descriptor(
             intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
         )
-        self.dev = dev
+        if self.ep_out is None or self.ep_in is None:
+            self.close()
+            raise RuntimeError("Endpoints USB AOA no encontrados en el dispositivo")
         self.lock = threading.Lock()
 
     def _find_or_switch_device(self):
@@ -640,11 +710,11 @@ class AoaTransport:
         for d in candidates:
             try:
                 ver = d.ctrl_transfer(0xC0, 51, 0, 0, 2)
-                if struct.unpack("<H", ver)[0] >= 1:
+                if len(ver) >= 2 and struct.unpack("<H", ver[:2])[0] >= 1:
                     self._send_aoa_string(d, 0, "USBDisplay")
                     self._send_aoa_string(d, 1, "SecondaryMonitor")
                     self._send_aoa_string(d, 2, "USB Secondary Display")
-                    self._send_aoa_string(d, 3, "1.0")
+                    self._send_aoa_string(d, 3, "1.1")
                     d.ctrl_transfer(0x40, 53, 0, 0, None)
                     break
             except Exception:
@@ -666,12 +736,25 @@ class AoaTransport:
         with self.lock:
             self.ep_out.write(data, timeout=2000)
 
-    def recv_exact(self, n: int) -> bytes:
+    def recv_exact(self, n: int, stop_event: threading.Event = None) -> bytes:
         buf = bytearray()
+        usb_timeout_cls = getattr(self.usb_core, "USBTimeoutError", None)
         while len(buf) < n:
-            data = bytes(self.ep_in.read(64, timeout=2000))
-            if data:
-                buf.extend(data)
+            if stop_event is not None and stop_event.is_set():
+                raise EOFError("Sesion AOA detenida")
+            try:
+                data = bytes(self.ep_in.read(64, timeout=1000))
+                if data:
+                    buf.extend(data)
+            except Exception as exc:
+                is_timeout = (usb_timeout_cls is not None and isinstance(exc, usb_timeout_cls))
+                if not is_timeout:
+                    errno_val = getattr(exc, "errno", None)
+                    msg = str(exc).lower()
+                    is_timeout = errno_val in (110, 60) or "timed out" in msg or "timeout" in msg
+                if is_timeout:
+                    continue
+                raise
         return bytes(buf)
 
     def close(self):
@@ -679,6 +762,161 @@ class AoaTransport:
             self.usb_util.dispose_resources(self.dev)
         except Exception:
             pass
+
+
+class PrioritizedTransport:
+    """
+    Decouples USB/socket writes from producers so PC->tablet audio and control packets
+    always preempt video frames, and stale MJPEG frames are dropped under USB congestion.
+    """
+
+    def __init__(self, inner, stop_event: threading.Event = None):
+        self.inner = inner
+        self.stop_event = stop_event
+        self.cond = threading.Condition()
+        self.ctrl_q = deque()
+        self.audio_q = deque(maxlen=48)
+        self.mjpeg_slot = None
+        self.h264_q = deque()
+        self.h264_drop_until_keyframe = False
+        self.dropped_video = 0
+        self.closed = False
+        self.broken_err = None
+        if hasattr(inner, "recv_exact"):
+            self.recv_exact = inner.recv_exact
+        self.writer_thread = threading.Thread(target=self._write_loop, daemon=True)
+        self.writer_thread.start()
+
+    def is_broken(self) -> bool:
+        return self.broken_err is not None
+
+    def raise_if_broken(self):
+        if self.broken_err is not None:
+            raise self.broken_err
+
+    def consume_dropped_video(self) -> int:
+        with self.cond:
+            d = self.dropped_video
+            self.dropped_video = 0
+            return d
+
+    def send(self, data: bytes):
+        self.send_control(data)
+
+    def send_control(self, data: bytes):
+        with self.cond:
+            if self.broken_err is not None:
+                raise self.broken_err
+            if self.closed:
+                return
+            self.ctrl_q.append(data)
+            self.cond.notify()
+
+    def send_audio(self, data: bytes):
+        with self.cond:
+            if self.broken_err is not None:
+                raise self.broken_err
+            if self.closed:
+                return
+            self.audio_q.append(data)
+            self.cond.notify()
+
+    def send_mjpeg(self, data: bytes):
+        with self.cond:
+            if self.broken_err is not None:
+                raise self.broken_err
+            if self.closed:
+                return
+            if self.mjpeg_slot is not None:
+                self.dropped_video += 1
+            self.mjpeg_slot = data
+            self.cond.notify()
+
+    def send_h264(self, data: bytes, is_config: bool = False, is_keyframe: bool = False):
+        with self.cond:
+            if self.broken_err is not None:
+                raise self.broken_err
+            if self.closed:
+                return
+            if is_config:
+                self.h264_q.append((True, data))
+                self.cond.notify()
+                return
+            if is_keyframe:
+                # Fresh IDR resets delta-drop state and flushes older queued frames safely
+                dropped = len(self.h264_q)
+                if dropped > 0:
+                    kept = deque(item for item in self.h264_q if item[0])
+                    self.dropped_video += (dropped - len(kept))
+                    self.h264_q = kept
+                self.h264_drop_until_keyframe = False
+                self.h264_q.append((False, data))
+                self.cond.notify()
+                return
+            if self.h264_drop_until_keyframe or len(self.h264_q) >= 60:
+                self.h264_drop_until_keyframe = True
+                self.dropped_video += 1
+                return
+            self.h264_q.append((False, data))
+            self.cond.notify()
+
+    def _next_packet_locked(self):
+        if self.ctrl_q:
+            return self.ctrl_q.popleft()
+        if self.audio_q:
+            return self.audio_q.popleft()
+        if self.mjpeg_slot is not None:
+            pkt = self.mjpeg_slot
+            self.mjpeg_slot = None
+            return pkt
+        if self.h264_q:
+            return self.h264_q.popleft()[1]
+        return None
+
+    def _write_loop(self):
+        while True:
+            with self.cond:
+                pkt = self._next_packet_locked()
+                while pkt is None and not self.closed:
+                    self.cond.wait(timeout=0.2)
+                    pkt = self._next_packet_locked()
+                if pkt is None and self.closed:
+                    break
+            try:
+                self.inner.send(pkt)
+            except Exception as exc:
+                with self.cond:
+                    if self.broken_err is None:
+                        self.broken_err = exc
+                    self.closed = True
+                    self.ctrl_q.clear()
+                    self.audio_q.clear()
+                    self.mjpeg_slot = None
+                    self.h264_q.clear()
+                    self.cond.notify_all()
+                if self.stop_event is not None:
+                    self.stop_event.set()
+                break
+
+    def send_disconnect_best_effort(self, pkt: bytes):
+        with self.cond:
+            broken = self.broken_err is not None
+        if not broken:
+            try:
+                self.inner.send(pkt)
+            except Exception:
+                pass
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.ctrl_q.clear()
+            self.audio_q.clear()
+            self.mjpeg_slot = None
+            self.h264_q.clear()
+            self.cond.notify_all()
+        self.writer_thread.join(timeout=0.8)
+        self.inner.close()
 
 
 # --- Audio Helpers (Windows WASAPI Float32/Int16 + 44100 Hz Resampler) ---
@@ -706,9 +944,18 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
     Converts Float32 or Int16 multi-channel PCM into Android-safe 16-bit PCM (1 or 2 ch) at dst_rate.
     Uses NumPy vectorized ops when available, with pure-Python array fallback (no audioop required).
     """
+    src_channels = max(1, int(src_channels))
     out_ch = 2 if src_channels >= 2 else 1
     if not raw_bytes:
         return b"", out_ch
+
+    sample_bytes = 4 if is_float32 else 2
+    frame_bytes = src_channels * sample_bytes
+    usable_len = (len(raw_bytes) // frame_bytes) * frame_bytes
+    if usable_len <= 0:
+        return b"", out_ch
+    if usable_len != len(raw_bytes):
+        raw_bytes = raw_bytes[:usable_len]
 
     if _np is not None:
         if is_float32:
@@ -743,7 +990,9 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
         i16 = array.array("h")
         if src_channels == out_ch:
             for v in floats:
-                if v > 1.0:
+                if v != v:
+                    v = 0.0
+                elif v > 1.0:
                     v = 1.0
                 elif v < -1.0:
                     v = -1.0
@@ -753,7 +1002,9 @@ def convert_to_pcm16_stereo(raw_bytes: bytes, is_float32: bool, src_channels: in
                 base = f * src_channels
                 for c in range(out_ch):
                     v = floats[base + c]
-                    if v > 1.0:
+                    if v != v:
+                        v = 0.0
+                    elif v > 1.0:
                         v = 1.0
                     elif v < -1.0:
                         v = -1.0
@@ -807,7 +1058,10 @@ def list_audio_devices():
         except Exception:
             pass
         for i in range(p.get_device_count()):
-            info = p.get_device_info_by_index(i)
+            try:
+                info = p.get_device_info_by_index(i)
+            except Exception:
+                continue
             flags = []
             if info.get("maxInputChannels", 0) > 0:
                 flags.append(f"IN:{info['maxInputChannels']}")
@@ -840,11 +1094,15 @@ class TabletMicReceiver:
         self.pcm_q = queue.Queue(maxsize=32)
         self.closed = False
         self.lock = threading.Lock()
+        self.wav_lock = threading.Lock()
+        self.stream_lock = threading.Lock()
         self.worker = threading.Thread(target=self._play_loop, daemon=True)
         self.worker.start()
 
     def configure(self, sample_rate: int, channels: int):
         with self.lock:
+            if self.closed:
+                return
             self.sample_rate = max(8000, min(96000, sample_rate))
             self.channels = 1 if channels <= 1 else 2
             self._close_streams_locked()
@@ -855,7 +1113,8 @@ class TabletMicReceiver:
                     wf.setnchannels(self.channels)
                     wf.setsampwidth(2)
                     wf.setframerate(self.sample_rate)
-                    self.wav_file = wf
+                    with self.wav_lock:
+                        self.wav_file = wf
                     self.state.set_mic_status(f"Grabando WAV: {self.mic_wav_path} ({self.sample_rate}Hz)")
                     print(f"\n-> Grabando microfono de tablet en: {self.mic_wav_path} ({self.sample_rate}Hz)")
                 except Exception as exc:
@@ -867,7 +1126,7 @@ class TabletMicReceiver:
                         self.pa = self.pa_mod.PyAudio()
                     target_idx, target_name = self._pick_output_device()
                     if target_idx is not None:
-                        self.out_stream = self.pa.open(
+                        stream = self.pa.open(
                             format=self.pa_mod.paInt16,
                             channels=self.channels,
                             rate=self.sample_rate,
@@ -875,6 +1134,8 @@ class TabletMicReceiver:
                             output_device_index=target_idx,
                             frames_per_buffer=max(256, int(self.sample_rate * 0.02)),
                         )
+                        with self.stream_lock:
+                            self.out_stream = stream
                         self.state.set_mic_status(f"ACTIVO -> {target_name} ({self.sample_rate}Hz)")
                         print(f"\n-> Microfono de tablet enrutado a: {target_name} ({self.sample_rate}Hz)")
                     elif not self.notice_printed:
@@ -885,17 +1146,23 @@ class TabletMicReceiver:
                             "para usarlo en Windows/Discord, o usa --mic-out speaker / --mic-wav mic.wav"
                         )
                 except Exception as exc:
+                    self.state.set_mic_status(f"Error salida mic: {exc}")
                     print(f"\n[Audio] Error abriendo salida para microfono tablet: {exc}")
 
     def _pick_output_device(self):
         if self.mic_device_idx is not None:
             info = self.pa.get_device_info_by_index(self.mic_device_idx)
+            if info.get("maxOutputChannels", 0) < 1:
+                raise RuntimeError(f"Dispositivo --mic-device {self.mic_device_idx} sin canales de salida")
             return self.mic_device_idx, info.get("name", f"Device {self.mic_device_idx}")
 
         virtual_keywords = ("cable input", "vb-audio", "voicemeeter", "virtual")
         if self.mic_out_mode in ("auto", "cable"):
             for i in range(self.pa.get_device_count()):
-                info = self.pa.get_device_info_by_index(i)
+                try:
+                    info = self.pa.get_device_info_by_index(i)
+                except Exception:
+                    continue
                 name = str(info.get("name", ""))
                 if info.get("maxOutputChannels", 0) >= self.channels and any(k in name.lower() for k in virtual_keywords):
                     return i, name
@@ -908,11 +1175,13 @@ class TabletMicReceiver:
     def enqueue_pcm(self, data: bytes):
         if self.closed or not data:
             return
-        if self.wav_file is not None:
-            try:
-                self.wav_file.writeframes(data)
-            except Exception:
-                pass
+        with self.wav_lock:
+            wf = self.wav_file
+            if wf is not None:
+                try:
+                    wf.writeframes(data)
+                except Exception:
+                    pass
         if self.out_stream is None:
             return
         try:
@@ -930,27 +1199,32 @@ class TabletMicReceiver:
                 chunk = self.pcm_q.get(timeout=0.2)
             except queue.Empty:
                 continue
-            stream = self.out_stream
-            if stream is not None:
-                try:
-                    stream.write(chunk)
-                except Exception:
-                    pass
+            with self.stream_lock:
+                stream = self.out_stream
+                if stream is not None:
+                    try:
+                        stream.write(chunk)
+                    except Exception:
+                        pass
 
     def _close_streams_locked(self):
-        if self.out_stream is not None:
-            try:
-                self.out_stream.stop_stream()
-                self.out_stream.close()
-            except Exception:
-                pass
+        with self.stream_lock:
+            stream = self.out_stream
             self.out_stream = None
-        if self.wav_file is not None:
-            try:
-                self.wav_file.close()
-            except Exception:
-                pass
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+        with self.wav_lock:
+            wf = self.wav_file
             self.wav_file = None
+            if wf is not None:
+                try:
+                    wf.close()
+                except Exception:
+                    pass
 
     def close(self):
         self.closed = True
@@ -962,11 +1236,18 @@ class TabletMicReceiver:
                 except Exception:
                     pass
                 self.pa = None
+        self.worker.join(timeout=0.8)
 
 
 def _resolve_wasapi_loopback(pa_mod, p, audio_device_idx):
     """Finds the best WASAPI loopback device on Windows (supports --audio-device, default output, or any loopback)."""
-    all_loopbacks = list(p.get_loopback_device_info_generator())
+    all_loopbacks = []
+    if hasattr(p, "get_loopback_device_info_generator"):
+        try:
+            all_loopbacks = list(p.get_loopback_device_info_generator())
+        except Exception:
+            all_loopbacks = []
+
     if audio_device_idx is not None:
         info = p.get_device_info_by_index(audio_device_idx)
         if info.get("isLoopbackDevice"):
@@ -977,12 +1258,13 @@ def _resolve_wasapi_loopback(pa_mod, p, audio_device_idx):
                 return dev
         return info  # Allow direct input/virtual line-in if user passed an input device index
 
-    try:
-        dev = p.get_default_wasapi_loopback()
-        if dev is not None:
-            return dev
-    except Exception:
-        pass
+    if hasattr(p, "get_default_wasapi_loopback"):
+        try:
+            dev = p.get_default_wasapi_loopback()
+            if dev is not None:
+                return dev
+        except Exception:
+            pass
 
     try:
         wasapi_info = p.get_host_api_info_by_type(pa_mod.paWASAPI)
@@ -1052,6 +1334,22 @@ def _open_loopback_stream(pa_mod, p, dev, pcm_queue: queue.Queue):
     raise RuntimeError(last_err or "No se pudo abrir flujo WASAPI loopback")
 
 
+def _send_ctrl(transport, pkt: bytes):
+    fn = getattr(transport, "send_control", None)
+    if fn is not None:
+        fn(pkt)
+    else:
+        transport.send(pkt)
+
+
+def _send_audio(transport, pkt: bytes):
+    fn = getattr(transport, "send_audio", None)
+    if fn is not None:
+        fn(pkt)
+    else:
+        transport.send(pkt)
+
+
 def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: threading.Event, audio_device_idx=None, ready_event: threading.Event = None):
     """Captures Windows system audio (WASAPI loopback or soundcard) and streams 44100Hz Int16 PCM to tablet."""
     def signal_ready():
@@ -1098,7 +1396,7 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
 
             sent_cfg = False
             if state.is_audio_out_active():
-                transport.send(pack_audio_config(TARGET_ANDROID_AUDIO_RATE, out_ch, 16))
+                _send_ctrl(transport, pack_audio_config(TARGET_ANDROID_AUDIO_RATE, out_ch, 16))
                 sent_cfg = True
             signal_ready()
 
@@ -1117,9 +1415,9 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
                 if not pcm16:
                     continue
                 if not sent_cfg:
-                    transport.send(pack_audio_config(TARGET_ANDROID_AUDIO_RATE, effective_ch, 16))
+                    _send_ctrl(transport, pack_audio_config(TARGET_ANDROID_AUDIO_RATE, effective_ch, 16))
                     sent_cfg = True
-                transport.send(pack_packet(TYPE_AUDIO_PCM, 0, pcm16))
+                _send_audio(transport, pack_packet(TYPE_AUDIO_PCM, 0, pcm16))
         except Exception as exc:
             state.set_audio_status(f"Error WASAPI: {exc}")
             signal_ready()
@@ -1143,7 +1441,7 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
             state.set_audio_status(f"ACTIVO (soundcard) -> {speaker.name} @ {TARGET_ANDROID_AUDIO_RATE}Hz")
             sent_cfg = False
             if state.is_audio_out_active():
-                transport.send(pack_audio_config(TARGET_ANDROID_AUDIO_RATE, 2, 16))
+                _send_ctrl(transport, pack_audio_config(TARGET_ANDROID_AUDIO_RATE, 2, 16))
                 sent_cfg = True
             signal_ready()
             frames_per_chunk = int(TARGET_ANDROID_AUDIO_RATE * 0.02)
@@ -1158,9 +1456,9 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
                     else:
                         continue
                     if not sent_cfg:
-                        transport.send(pack_audio_config(TARGET_ANDROID_AUDIO_RATE, 2, 16))
+                        _send_ctrl(transport, pack_audio_config(TARGET_ANDROID_AUDIO_RATE, 2, 16))
                         sent_cfg = True
-                    transport.send(pack_packet(TYPE_AUDIO_PCM, 0, pcm16))
+                    _send_audio(transport, pack_packet(TYPE_AUDIO_PCM, 0, pcm16))
         except Exception as exc:
             state.set_audio_status(f"Error soundcard: {exc}")
             signal_ready()
@@ -1171,36 +1469,51 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
 
 def start_backchannel_and_ping(transport, injector: TouchInjector, state: MonitorState, mic_receiver: TabletMicReceiver, stop_event: threading.Event):
     if hasattr(transport, "recv_exact"):
+        def _call_recv(n: int) -> bytes:
+            try:
+                return transport.recv_exact(n, stop_event=stop_event)
+            except TypeError:
+                return transport.recv_exact(n)
+
         def recv_loop():
-            while not state.stop_requested and not stop_event.is_set():
-                try:
-                    hdr = transport.recv_exact(12)
+            try:
+                while not state.stop_requested and not stop_event.is_set():
+                    hdr = _call_recv(12)
                     magic, pkt_type, _flags, _ts, plen = struct.unpack(">4sBBHI", hdr)
                     if magic != MAGIC:
                         continue
-                    payload = transport.recv_exact(plen) if plen > 0 else b""
-                    if pkt_type == TYPE_TOUCH:
-                        injector.handle_touch(payload)
-                    elif pkt_type == TYPE_DISPLAY_INFO and len(payload) >= 4:
-                        tw, th = struct.unpack(">HH", payload[:4])
-                        state.update_tablet_size(tw, th)
-                    elif pkt_type == TYPE_MIC_CONFIG and len(payload) >= 6:
-                        sr, ch, _bits = struct.unpack(">IBB", payload[:6])
-                        mic_receiver.configure(sr, ch)
-                    elif pkt_type == TYPE_MIC_PCM:
-                        mic_receiver.enqueue_pcm(payload)
-                    elif pkt_type == TYPE_AUDIO_CTRL and len(payload) >= 2:
-                        state.set_remote_audio_ctrl(payload[0] != 0, payload[1] != 0)
-                except Exception:
-                    break
+                    if plen > 4 * 1024 * 1024:
+                        raise EOFError(f"Paquete entrante invalido: {plen} bytes")
+                    payload = _call_recv(plen) if plen > 0 else b""
+                    try:
+                        if pkt_type == TYPE_TOUCH:
+                            injector.handle_touch(payload)
+                        elif pkt_type == TYPE_DISPLAY_INFO and len(payload) >= 4:
+                            tw, th = struct.unpack(">HH", payload[:4])
+                            state.update_tablet_size(tw, th)
+                        elif pkt_type == TYPE_MIC_CONFIG and len(payload) >= 6:
+                            sr, ch, _bits = struct.unpack(">IBB", payload[:6])
+                            mic_receiver.configure(sr, ch)
+                        elif pkt_type == TYPE_MIC_PCM:
+                            mic_receiver.enqueue_pcm(payload)
+                        elif pkt_type == TYPE_AUDIO_CTRL and len(payload) >= 2:
+                            state.set_remote_audio_ctrl(payload[0] != 0, payload[1] != 0)
+                    except Exception:
+                        # Isolate non-fatal handler error so touch/mic backchannel stays alive
+                        continue
+            except Exception:
+                stop_event.set()
         threading.Thread(target=recv_loop, daemon=True).start()
 
     def ping_loop():
         while not state.stop_requested and not stop_event.is_set():
             time.sleep(1.0)
+            if stop_event.is_set() or state.stop_requested:
+                break
             try:
-                transport.send(pack_packet(TYPE_PING))
+                _send_ctrl(transport, pack_packet(TYPE_PING))
             except Exception:
+                stop_event.set()
                 break
     threading.Thread(target=ping_loop, daemon=True).start()
 
@@ -1208,8 +1521,16 @@ def start_backchannel_and_ping(transport, injector: TouchInjector, state: Monito
 def build_fast_jpeg_backend():
     """Selects fastest available JPEG backend: PyTurboJPEG SIMD > OpenCV SIMD > Multi-Worker Pillow."""
     turbo_note = None
+    cv2_mod = None
     try:
-        from turbojpeg import TurboJPEG, TJPF_BGRX, TJSAMP_420
+        if _np is not None:
+            import cv2 as _cv2
+            cv2_mod = _cv2
+    except Exception:
+        cv2_mod = None
+
+    try:
+        from turbojpeg import TurboJPEG, TJPF_BGRX, TJPF_RGB, TJSAMP_420
         candidates = [None]
         if sys.platform == "win32":
             candidates.extend([
@@ -1224,18 +1545,14 @@ def build_fast_jpeg_backend():
                 continue
             try:
                 tj = TurboJPEG(lib_path) if lib_path else TurboJPEG()
-                return ("turbojpeg", tj, (TJPF_BGRX, TJSAMP_420), None)
+                return ("turbojpeg", tj, (TJPF_BGRX, TJPF_RGB, TJSAMP_420, lib_path, TurboJPEG, cv2_mod), None)
             except Exception as exc:
                 turbo_note = str(exc)
     except ImportError:
         pass
 
-    try:
-        if _np is not None:
-            import cv2
-            return ("opencv", cv2, None, turbo_note)
-    except Exception:
-        pass
+    if cv2_mod is not None:
+        return ("opencv", cv2_mod, None, turbo_note)
     return ("pillow", None, None, turbo_note)
 
 
@@ -1335,19 +1652,56 @@ class LatestOrderedPacketMailbox:
             self.cond.notify_all()
 
 
-def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, max_w: int, max_h: int, fps: int, quality: int, match_res: bool, audio_ready_event: threading.Event = None):
+def _send_mjpeg_pkt(transport, pkt: bytes):
+    fn = getattr(transport, "send_mjpeg", None)
+    if fn is not None:
+        fn(pkt)
+    else:
+        transport.send(pkt)
+
+
+def _send_h264_pkt(transport, pkt: bytes, is_config: bool = False, is_keyframe: bool = False):
+    fn = getattr(transport, "send_h264", None)
+    if fn is not None:
+        fn(pkt, is_config=is_config, is_keyframe=is_keyframe)
+    else:
+        transport.send(pkt)
+
+
+def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, max_w: int, max_h: int, fps: int, quality: int, match_res: bool, audio_ready_event: threading.Event = None, stop_event: threading.Event = None):
     import mss
     from PIL import Image
 
     resampling_ns = getattr(Image, "Resampling", Image)
-    resample_filter = getattr(resampling_ns, "BOX", getattr(resampling_ns, "BILINEAR"))
+    resample_filter = getattr(resampling_ns, "BILINEAR", getattr(resampling_ns, "BOX"))
     backend_name, backend_obj, backend_meta, turbo_note = build_fast_jpeg_backend()
-    num_workers = 1 if backend_name in ("turbojpeg", "opencv") else min(4, max(2, (os.cpu_count() or 2)))
+    # Allow 2 workers with per-thread TurboJPEG so CPU resize overlaps libjpeg-turbo SIMD encoding
+    num_workers = 2 if backend_name == "turbojpeg" else (1 if backend_name == "opencv" else min(4, max(2, (os.cpu_count() or 2))))
+    thread_local = threading.local()
 
     interval = 1.0 / max(1, fps)
     raw_mailbox = LatestFrameMailbox()
     pkt_mailbox = LatestOrderedPacketMailbox()
     capture_err = [None]
+
+    def _is_stopped() -> bool:
+        return state.stop_requested or (stop_event is not None and stop_event.is_set())
+
+    def _grab_with_recovery(sct_cur, monitor_rect_cur, desired_idx):
+        for attempt in range(5):
+            try:
+                return sct_cur, monitor_rect_cur, sct_cur.grab(monitor_rect_cur)
+            except Exception:
+                if _is_stopped() or attempt == 4:
+                    raise
+                time.sleep(0.12)
+                try:
+                    sct_cur.close()
+                except Exception:
+                    pass
+                sct_cur = create_mss(mss)
+                _, monitor_rect_cur, _ = resolve_active_monitor(sct_cur, desired_idx)
+        raise RuntimeError("Fallo persistente capturando pantalla")
 
     def capture_loop():
         saved_win_mode = None
@@ -1374,12 +1728,11 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
             print(f"-> Pipeline Video: {backend_name.upper()} x{num_workers} hilos | calidad={quality} | objetivo={fps} FPS")
             if turbo_note and backend_name != "turbojpeg":
-                print("   (Nota: PyTurboJPEG no encontro turbojpeg.dll en Windows; usando Pillow multi-hilo)")
-            transport.send(pack_config(2, target_w, target_h, fps))
+                print("   (Nota: PyTurboJPEG no encontro turbojpeg.dll en Windows; usando respaldo rapido)")
+            _send_ctrl(transport, pack_config(2, target_w, target_h, fps))
 
-            while not state.stop_requested and not raw_mailbox.closed:
-                t0 = time.perf_counter()
-
+            next_frame_t = time.perf_counter()
+            while not _is_stopped() and not raw_mailbox.closed:
                 new_tw, new_th, tab_updated = state.consume_tablet_size()
                 desired = state.get_index()
                 if desired != active_idx or tab_updated:
@@ -1399,16 +1752,21 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                     injector.update_rect(monitor_rect)
                     target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
                     print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
-                    transport.send(pack_config(2, target_w, target_h, fps))
+                    _send_ctrl(transport, pack_config(2, target_w, target_h, fps))
+                    next_frame_t = time.perf_counter()
 
-                shot = sct.grab(monitor_rect)
+                sct, monitor_rect, shot = _grab_with_recovery(sct, monitor_rect, active_idx)
                 cursor = get_cursor_in_monitor(monitor_rect)
                 seq += 1
                 raw_mailbox.put((seq, shot.bgra, shot.size, monitor_rect["width"], monitor_rect["height"], target_w, target_h, active_idx, cursor))
 
-                dt = time.perf_counter() - t0
-                if dt < interval:
-                    time.sleep(interval - dt)
+                next_frame_t += interval
+                now = time.perf_counter()
+                sleep_for = next_frame_t - now
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                elif sleep_for < -interval * 2.0:
+                    next_frame_t = now
         except Exception as exc:
             capture_err[0] = exc
         finally:
@@ -1421,9 +1779,18 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             pkt_mailbox.close()
             restore_windows_monitor_resolution(saved_win_mode)
 
+    def _get_worker_tj():
+        tj = getattr(thread_local, "tj", None)
+        if tj is None:
+            lib_path = backend_meta[3]
+            tj_cls = backend_meta[4]
+            tj = tj_cls(lib_path) if lib_path else tj_cls()
+            thread_local.tj = tj
+        return tj
+
     def encode_worker():
         local_buf = io.BytesIO()
-        while not state.stop_requested and not raw_mailbox.closed:
+        while not _is_stopped() and not raw_mailbox.closed:
             item = raw_mailbox.take(timeout=0.1)
             if item is None:
                 continue
@@ -1431,19 +1798,53 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             need_resize = (target_w != src_w or target_h != src_h)
 
             try:
-                if backend_name == "turbojpeg" and not need_resize:
-                    if cursor is not None:
-                        buf = raw_buf if isinstance(raw_buf, bytearray) else bytearray(raw_buf)
-                        paint_cursor_on_bgra(buf, src_w, src_h, cursor[0], cursor[1], cursor[2], 1)
+                if backend_name == "turbojpeg":
+                    tj_bgrx, tj_rgb, tj_subsamp, _lib_path, _tj_cls, cv2_mod = backend_meta
+                    tj = _get_worker_tj()
+                    if not need_resize:
+                        if cursor is not None:
+                            buf = raw_buf if isinstance(raw_buf, bytearray) else bytearray(raw_buf)
+                            paint_cursor_on_bgra(buf, src_w, src_h, cursor[0], cursor[1], cursor[2], 1)
+                        else:
+                            buf = raw_buf if isinstance(raw_buf, (bytes, bytearray)) else bytes(raw_buf)
+                        jpeg_bytes = tj.encode(
+                            buf,
+                            quality=quality,
+                            pixel_format=tj_bgrx,
+                            jpeg_subsample=tj_subsamp,
+                        )
+                    elif cv2_mod is not None and _np is not None:
+                        arr = _np.frombuffer(raw_buf, dtype=_np.uint8).reshape((src_h, src_w, 4))
+                        resized = cv2_mod.resize(arr, (target_w, target_h), interpolation=cv2_mod.INTER_LINEAR)
+                        if cursor is not None:
+                            cx = int(cursor[0] * (target_w / float(max(1, src_w))))
+                            cy = int(cursor[1] * (target_h / float(max(1, src_h))))
+                            paint_cursor_on_bgr_numpy(resized, cx, cy, cursor[2], 1)
+                        jpeg_bytes = tj.encode(
+                            resized,
+                            quality=quality,
+                            pixel_format=tj_bgrx,
+                            jpeg_subsample=tj_subsamp,
+                        )
                     else:
-                        buf = bytes(raw_buf) if not isinstance(raw_buf, (bytes, bytearray)) else raw_buf
-                    tj_fmt, tj_subsamp = backend_meta
-                    jpeg_bytes = backend_obj.encode(
-                        buf,
-                        quality=quality,
-                        pixel_format=tj_fmt,
-                        jpeg_subsample=tj_subsamp,
-                    )
+                        img = Image.frombuffer("RGB", shot_size, raw_buf, "raw", "BGRX", 0, 1)
+                        img = img.resize((target_w, target_h), resample_filter)
+                        if cursor is not None:
+                            cx = int(cursor[0] * (target_w / float(max(1, src_w))))
+                            cy = int(cursor[1] * (target_h / float(max(1, src_h))))
+                            paint_cursor_on_pil_rgb(img, cx, cy, cursor[2], 1)
+                        if _np is not None:
+                            jpeg_bytes = tj.encode(
+                                _np.asarray(img),
+                                quality=quality,
+                                pixel_format=tj_rgb,
+                                jpeg_subsample=tj_subsamp,
+                            )
+                        else:
+                            local_buf.seek(0)
+                            local_buf.truncate(0)
+                            img.save(local_buf, format="JPEG", quality=quality, subsampling=2, optimize=False)
+                            jpeg_bytes = local_buf.getvalue()
                 elif backend_name == "opencv":
                     cv2 = backend_obj
                     arr = _np.frombuffer(raw_buf, dtype=_np.uint8).reshape((src_h, src_w, 4))
@@ -1469,14 +1870,10 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                         cx = int(cursor[0] * (target_w / float(max(1, src_w))))
                         cy = int(cursor[1] * (target_h / float(max(1, src_h))))
                         paint_cursor_on_pil_rgb(img, cx, cy, cursor[2], 1)
-                    if backend_name == "turbojpeg":
-                        _, tj_subsamp = backend_meta
-                        jpeg_bytes = backend_obj.encode(_np.asarray(img), quality=quality, jpeg_subsample=tj_subsamp)
-                    else:
-                        local_buf.seek(0)
-                        local_buf.truncate(0)
-                        img.save(local_buf, format="JPEG", quality=quality, subsampling=2, optimize=False)
-                        jpeg_bytes = local_buf.getvalue()
+                    local_buf.seek(0)
+                    local_buf.truncate(0)
+                    img.save(local_buf, format="JPEG", quality=quality, subsampling=2, optimize=False)
+                    jpeg_bytes = local_buf.getvalue()
 
                 pkt = pack_packet(TYPE_MJPEG_FRAME, FLAG_KEYFRAME, jpeg_bytes)
                 pkt_mailbox.put(seq, (active_idx, target_w, target_h, pkt))
@@ -1496,7 +1893,9 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
     t_stat = time.perf_counter()
 
     try:
-        while not state.stop_requested:
+        while not _is_stopped():
+            if hasattr(transport, "raise_if_broken"):
+                transport.raise_if_broken()
             out_item = pkt_mailbox.take(timeout=0.2)
             if out_item is None:
                 if not cap_thread.is_alive():
@@ -1504,7 +1903,7 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                 continue
 
             active_idx, target_w, target_h, pkt = out_item
-            transport.send(pkt)
+            _send_mjpeg_pkt(transport, pkt)
 
             frames += 1
             total_bytes += len(pkt)
@@ -1512,7 +1911,9 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             if now - t_stat >= 2.0:
                 real_fps = frames / (now - t_stat)
                 mbps = (total_bytes * 8) / ((now - t_stat) * 1_000_000)
-                print(f"\r[Monitor {active_idx}] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps   ", end="")
+                dropped = transport.consume_dropped_video() if hasattr(transport, "consume_dropped_video") else 0
+                drop_txt = f" | descartados={dropped}" if dropped > 0 else ""
+                print(f"\r[Monitor {active_idx}] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
                 sys.stdout.flush()
                 frames = 0
                 total_bytes = 0
@@ -1520,6 +1921,8 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
 
         if capture_err[0] is not None:
             raise capture_err[0]
+        if hasattr(transport, "raise_if_broken"):
+            transport.raise_if_broken()
     finally:
         raw_mailbox.close()
         pkt_mailbox.close()
@@ -1528,15 +1931,57 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             t.join(timeout=0.5)
 
 
-def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, max_w: int, max_h: int, fps: int, bitrate: str, match_res: bool):
+def check_ffmpeg_h264_usable() -> bool:
+    """Verifies that ffmpeg exists and supports libx264 encoding cleanly."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return False
+    try:
+        res = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return res.returncode == 0 and ("libx264" in res.stdout or "h264" in res.stdout)
+    except Exception:
+        return False
+
+
+def _find_annexb_start(buf: bytearray, pos: int = 0):
+    """Finds next 4-byte (00 00 00 01) or 3-byte (00 00 01) Annex-B start code."""
+    n = len(buf)
+    i = pos
+    while i <= n - 3:
+        idx = buf.find(b"\x00\x00", i)
+        if idx < 0 or idx > n - 3:
+            return -1, 0
+        if idx + 3 < n and buf[idx + 2] == 0 and buf[idx + 3] == 1:
+            return idx, 4
+        if buf[idx + 2] == 1:
+            return idx, 3
+        i = idx + 1
+    return -1, 0
+
+
+def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, max_w: int, max_h: int, fps: int, bitrate: str, match_res: bool, stop_event: threading.Event = None) -> str:
+    """
+    Streams zero-latency H.264 via ffmpeg piped rawvideo -> Annex-B NAL parser -> tablet MediaCodec.
+    Returns exit status: 'reconfigure', 'stopped', 'encoder_failed', or 'transport_error'.
+    """
     import mss
 
     saved_win_mode = None
     sct = None
     proc = None
+    stderr_lines = deque(maxlen=6)
+
+    def _is_stopped() -> bool:
+        return state.stop_requested or (stop_event is not None and stop_event.is_set())
+
     try:
         sct = create_mss(mss)
-        time.sleep(0.25)
+        time.sleep(0.15)
         tablet_w, tablet_h, _ = state.consume_tablet_size()
         active_idx, monitor_rect, monitors = resolve_active_monitor(sct, state.get_index())
 
@@ -1553,10 +1998,11 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
         injector.update_rect(monitor_rect)
         target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
         print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
-        transport.send(pack_config(1, target_w, target_h, fps))
+        _send_ctrl(transport, pack_config(1, target_w, target_h, fps))
 
+        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
         cmd = [
-            "ffmpeg", "-loglevel", "error",
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error",
             "-f", "rawvideo", "-pix_fmt", "bgr0",
             "-s", f"{monitor_rect['width']}x{monitor_rect['height']}",
             "-r", str(fps), "-i", "pipe:0",
@@ -1565,33 +2011,70 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
             "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-tune", "zerolatency",
             "-bf", "0", "-threads", "4",
             "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate,
-            "-g", str(fps * 2),
+            "-g", str(max(fps, fps * 2)),
+            "-flush_packets", "1",
             "-f", "h264", "pipe:1"
         ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         feed_box = LatestFrameMailbox()
+        reconfigure_requested = [False]
+
+        def drain_stderr():
+            try:
+                while proc.stderr is not None:
+                    line = proc.stderr.readline()
+                    if not line:
+                        break
+                    txt = line.decode("utf-8", errors="replace").strip()
+                    if txt:
+                        stderr_lines.append(txt)
+            except Exception:
+                pass
 
         def grab_frames():
             interval = 1.0 / max(1, fps)
             sct_feed = create_mss(mss)
+            cur_rect = dict(monitor_rect)
+            next_frame_t = time.perf_counter()
+            fail_streak = 0
             try:
-                while proc.poll() is None and not state.stop_requested and not feed_box.closed:
+                while proc.poll() is None and not _is_stopped() and not feed_box.closed:
                     _, _, tab_changed = state.consume_tablet_size()
                     if state.get_index() != active_idx or tab_changed:
+                        reconfigure_requested[0] = True
                         break
-                    t0 = time.perf_counter()
-                    shot = sct_feed.grab(monitor_rect)
-                    cursor = get_cursor_in_monitor(monitor_rect)
+                    try:
+                        shot = sct_feed.grab(cur_rect)
+                        fail_streak = 0
+                    except Exception:
+                        fail_streak += 1
+                        if fail_streak >= 5 or _is_stopped():
+                            break
+                        time.sleep(0.12)
+                        try:
+                            sct_feed.close()
+                        except Exception:
+                            pass
+                        sct_feed = create_mss(mss)
+                        _, cur_rect, _ = resolve_active_monitor(sct_feed, active_idx)
+                        continue
+
+                    cursor = get_cursor_in_monitor(cur_rect)
                     frame_bytes = shot.bgra
                     if cursor is not None:
                         buf_arr = frame_bytes if isinstance(frame_bytes, bytearray) else bytearray(frame_bytes)
-                        scale = 2 if monitor_rect["width"] >= 1600 else 1
-                        paint_cursor_on_bgra(buf_arr, monitor_rect["width"], monitor_rect["height"], cursor[0], cursor[1], cursor[2], scale)
+                        scale = 2 if cur_rect["width"] >= 1600 else 1
+                        paint_cursor_on_bgra(buf_arr, cur_rect["width"], cur_rect["height"], cursor[0], cursor[1], cursor[2], scale)
                         frame_bytes = buf_arr
                     feed_box.put(frame_bytes)
-                    dt = time.perf_counter() - t0
-                    if dt < interval:
-                        time.sleep(interval - dt)
+
+                    next_frame_t += interval
+                    now = time.perf_counter()
+                    sleep_for = next_frame_t - now
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+                    elif sleep_for < -interval * 2.0:
+                        next_frame_t = now
             finally:
                 try:
                     sct_feed.close()
@@ -1600,61 +2083,124 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                 feed_box.close()
 
         def write_pipe():
-            while proc.poll() is None and not state.stop_requested:
-                frame_bytes = feed_box.take(timeout=0.1)
-                if frame_bytes is None:
-                    if feed_box.closed:
-                        break
-                    continue
-                try:
+            try:
+                while proc.poll() is None and not _is_stopped():
+                    frame_bytes = feed_box.take(timeout=0.1)
+                    if frame_bytes is None:
+                        if feed_box.closed:
+                            break
+                        continue
                     proc.stdin.write(frame_bytes)
                     proc.stdin.flush()
-                except Exception:
-                    break
-            try:
-                proc.terminate()
             except Exception:
                 pass
+            finally:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
 
-        threading.Thread(target=grab_frames, daemon=True).start()
-        threading.Thread(target=write_pipe, daemon=True).start()
+        err_thread = threading.Thread(target=drain_stderr, daemon=True)
+        grab_thread = threading.Thread(target=grab_frames, daemon=True)
+        write_thread = threading.Thread(target=write_pipe, daemon=True)
+        err_thread.start()
+        grab_thread.start()
+        write_thread.start()
 
         buf = bytearray()
-        start_code = b"\x00\x00\x00\x01"
+        pending_csd = bytearray()
         frames = 0
+        total_sent_frames = 0
         total_bytes = 0
         t_stat = time.perf_counter()
-        while proc.poll() is None and not state.stop_requested:
+
+        def _emit_nal(raw_nal: bytes):
+            nonlocal frames, total_sent_frames, total_bytes, t_stat
+            if len(raw_nal) <= 4:
+                return
+            nal_type = raw_nal[4] & 0x1F
+            if nal_type in (7, 8):
+                # Pair SPS + PPS into a single CSD packet so Android MediaCodec never drops SPS
+                pending_csd.extend(raw_nal)
+                if nal_type == 8:
+                    csd_bytes = bytes(pending_csd)
+                    pending_csd.clear()
+                    pkt = pack_packet(TYPE_H264_NAL, FLAG_CODEC_CONFIG, csd_bytes)
+                    _send_h264_pkt(transport, pkt, is_config=True)
+                    total_bytes += len(pkt)
+                return
+
+            if pending_csd:
+                csd_bytes = bytes(pending_csd)
+                pending_csd.clear()
+                csd_pkt = pack_packet(TYPE_H264_NAL, FLAG_CODEC_CONFIG, csd_bytes)
+                _send_h264_pkt(transport, csd_pkt, is_config=True)
+                total_bytes += len(csd_pkt)
+
+            is_kf = (nal_type == 5)
+            flags = FLAG_KEYFRAME if is_kf else 0
+            pkt = pack_packet(TYPE_H264_NAL, flags, raw_nal)
+            _send_h264_pkt(transport, pkt, is_keyframe=is_kf)
+            total_bytes += len(pkt)
+            if nal_type in (1, 5):
+                frames += 1
+                total_sent_frames += 1
+                now = time.perf_counter()
+                if now - t_stat >= 2.0:
+                    real_fps = frames / (now - t_stat)
+                    mbps = (total_bytes * 8) / ((now - t_stat) * 1_000_000)
+                    dropped = transport.consume_dropped_video() if hasattr(transport, "consume_dropped_video") else 0
+                    drop_txt = f" | omitidos={dropped}" if dropped > 0 else ""
+                    print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
+                    sys.stdout.flush()
+                    frames = 0
+                    total_bytes = 0
+                    t_stat = now
+
+        while not _is_stopped():
+            if hasattr(transport, "raise_if_broken"):
+                transport.raise_if_broken()
             chunk = proc.stdout.read(16384)
             if not chunk:
                 break
             buf.extend(chunk)
             while True:
-                first = buf.find(start_code)
+                first, sc_len1 = _find_annexb_start(buf, 0)
                 if first < 0:
                     break
-                second = buf.find(start_code, first + 4)
+                second, _sc_len2 = _find_annexb_start(buf, first + sc_len1)
                 if second < 0:
                     break
-                nal = bytes(buf[first:second])
+                nal_body = bytes(buf[first + sc_len1:second])
                 del buf[:second]
-                nal_type = nal[4] & 0x1F if len(nal) > 4 else 0
-                flags = FLAG_CODEC_CONFIG if nal_type in (7, 8) else (FLAG_KEYFRAME if nal_type == 5 else 0)
-                pkt = pack_packet(TYPE_H264_NAL, flags, nal)
-                transport.send(pkt)
-                total_bytes += len(pkt)
-                if nal_type in (1, 5):
-                    frames += 1
-                    now = time.perf_counter()
-                    if now - t_stat >= 2.0:
-                        real_fps = frames / (now - t_stat)
-                        mbps = (total_bytes * 8) / ((now - t_stat) * 1_000_000)
-                        print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps   ", end="")
-                        sys.stdout.flush()
-                        frames = 0
-                        total_bytes = 0
-                        t_stat = now
+                if nal_body:
+                    _emit_nal(b"\x00\x00\x00\x01" + nal_body)
+
+        # Flush trailing NAL if EOF reached cleanly
+        first, sc_len1 = _find_annexb_start(buf, 0)
+        if first >= 0 and len(buf) > first + sc_len1:
+            _emit_nal(b"\x00\x00\x00\x01" + bytes(buf[first + sc_len1:]))
+
         feed_box.close()
+        grab_thread.join(timeout=0.8)
+        write_thread.join(timeout=0.8)
+        if hasattr(transport, "is_broken") and transport.is_broken():
+            return "transport_error"
+        if _is_stopped():
+            return "stopped"
+        if reconfigure_requested[0]:
+            return "reconfigure"
+        if total_sent_frames == 0 or (proc.poll() is not None and proc.returncode != 0):
+            if stderr_lines:
+                print(f"\n[H.264] ffmpeg reporto: {' | '.join(stderr_lines)}")
+            return "encoder_failed"
+        return "reconfigure"
+    except Exception as exc:
+        if hasattr(transport, "is_broken") and transport.is_broken():
+            return "transport_error"
+        print(f"\n[H.264] Error inesperado en encoder: {exc}")
+        return "encoder_failed"
     finally:
         if sct is not None:
             try:
@@ -1662,6 +2208,12 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
             except Exception:
                 pass
         if proc is not None:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
             try:
                 proc.terminate()
                 proc.wait(timeout=1.5)
@@ -1673,14 +2225,44 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
         restore_windows_monitor_resolution(saved_win_mode)
 
 
+def find_adb_executable():
+    """Finds adb in PATH or standard Windows Android SDK / platform-tools folders."""
+    found = shutil.which("adb")
+    if found:
+        return found
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        user_prof = os.environ.get("USERPROFILE", "")
+        candidates = [
+            os.path.join(local_app, "Android", "Sdk", "platform-tools", "adb.exe"),
+            os.path.join(user_prof, "AppData", "Local", "Android", "Sdk", "platform-tools", "adb.exe"),
+            r"C:\Android\platform-tools\adb.exe",
+            r"C:\platform-tools\adb.exe",
+        ]
+        for cand in candidates:
+            if cand and os.path.isfile(cand):
+                return cand
+    return None
+
+
 def connect_transport(args):
     if args.mode == "adb":
-        subprocess.run(
-            ["adb", "forward", f"tcp:{args.port}", f"tcp:{args.port}"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        adb_bin = find_adb_executable()
+        if not adb_bin:
+            raise RuntimeError("No se encontro 'adb' en PATH ni en Android SDK (instala Android Platform-Tools)")
+        try:
+            subprocess.run(
+                [adb_bin, "forward", f"tcp:{args.port}", f"tcp:{args.port}"],
+                check=True,
+                timeout=5,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("adb forward tardo mas de 5s en responder")
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or "").strip() or "sin dispositivo ADB autorizado"
+            raise RuntimeError(f"adb forward fallo ({detail})")
         return TcpTransport("127.0.0.1", args.port)
     elif args.mode == "tcp":
         return TcpTransport(args.host, args.port)
@@ -1719,7 +2301,9 @@ def main():
     print_startup_banner()
 
     max_w, max_h = parse_resolution(args.target_res)
-    use_h264 = (args.codec == "h264") or (args.codec == "auto" and shutil.which("ffmpeg") is not None)
+    use_h264_default = (args.codec == "h264") or (args.codec == "auto" and check_ffmpeg_h264_usable())
+    if args.codec == "h264" and not check_ffmpeg_h264_usable():
+        print("[Aviso] --codec h264 solicitado pero ffmpeg con libx264 no responde; usando MJPEG Turbo si falla.")
     match_res = not args.no_match_res
 
     state = MonitorState(args.monitor, local_audio_enabled=not args.no_audio)
@@ -1727,45 +2311,63 @@ def main():
 
     print("-> Screendroid Host v1.1 listo. Esperando tablet por cable USB...")
 
-    while not state.stop_requested:
-        transport = None
-        mic_receiver = None
-        session_stop = threading.Event()
-        try:
-            transport = connect_transport(args)
-            injector = TouchInjector({"left": 0, "top": 0, "width": 1280, "height": 800})
-            mic_receiver = TabletMicReceiver(state, args.mic_out, args.mic_device, args.mic_wav)
-            audio_ready = threading.Event()
-            start_backchannel_and_ping(transport, injector, state, mic_receiver, session_stop)
-            start_pc_audio_loopback_thread(transport, state, session_stop, args.audio_device, audio_ready)
+    with WindowsHighResTimer(1):
+        while not state.stop_requested:
+            raw_transport = None
+            transport = None
+            mic_receiver = None
+            session_stop = threading.Event()
+            try:
+                raw_transport = connect_transport(args)
+                transport = PrioritizedTransport(raw_transport, stop_event=session_stop)
+                injector = TouchInjector({"left": 0, "top": 0, "width": 1280, "height": 800})
+                mic_receiver = TabletMicReceiver(state, args.mic_out, args.mic_device, args.mic_wav)
+                audio_ready = threading.Event()
+                start_backchannel_and_ping(transport, injector, state, mic_receiver, session_stop)
+                start_pc_audio_loopback_thread(transport, state, session_stop, args.audio_device, audio_ready)
 
-            while not state.stop_requested:
-                if use_h264:
-                    audio_ready.wait(timeout=1.2)
-                    print("-> Encoder: H.264 Hardware Zero-Latency (ffmpeg)")
-                    stream_h264_turbo(transport, state, injector, max_w, max_h, args.fps, args.bitrate, match_res)
-                else:
-                    stream_mjpeg_turbo(transport, state, injector, max_w, max_h, args.fps, args.quality, match_res, audio_ready)
+                use_h264 = use_h264_default
+                h264_failures = 0
+                while not state.stop_requested and not session_stop.is_set():
+                    if use_h264:
+                        audio_ready.wait(timeout=1.2)
+                        print("-> Encoder: H.264 Hardware Zero-Latency (ffmpeg)")
+                        reason = stream_h264_turbo(
+                            transport, state, injector, max_w, max_h, args.fps, args.bitrate, match_res, session_stop
+                        )
+                        if reason == "encoder_failed":
+                            h264_failures += 1
+                            if args.codec == "auto" or h264_failures >= 2:
+                                print("\n-> Respaldo automatico a MJPEG Turbo para asegurar imagen fluida...")
+                                use_h264 = False
+                        elif reason == "transport_error":
+                            transport.raise_if_broken()
+                            raise EOFError("Conexion USB interrumpida")
+                        elif reason == "stopped":
+                            break
+                    else:
+                        stream_mjpeg_turbo(
+                            transport, state, injector, max_w, max_h, args.fps, args.quality, match_res, audio_ready, session_stop
+                        )
 
-        except KeyboardInterrupt:
-            state.stop_requested = True
-            break
-        except Exception as exc:
-            if state.stop_requested:
+            except KeyboardInterrupt:
+                state.stop_requested = True
                 break
-            print(f"\r[Esperando USB ({args.mode})] {exc} — reintentando en 1.5s...   ", end="")
-            sys.stdout.flush()
-            time.sleep(1.5)
-        finally:
-            session_stop.set()
-            if mic_receiver is not None:
-                mic_receiver.close()
-            if transport is not None:
-                try:
-                    transport.send(pack_packet(TYPE_DISCONNECT))
-                except Exception:
-                    pass
-                transport.close()
+            except Exception as exc:
+                if state.stop_requested:
+                    break
+                print(f"\r[Esperando USB ({args.mode})] {exc} — reintentando en 1.5s...   ", end="")
+                sys.stdout.flush()
+                time.sleep(1.5)
+            finally:
+                session_stop.set()
+                if mic_receiver is not None:
+                    mic_receiver.close()
+                if transport is not None:
+                    transport.send_disconnect_best_effort(pack_packet(TYPE_DISCONNECT))
+                    transport.close()
+                elif raw_transport is not None:
+                    raw_transport.close()
 
     print("\nTransmision USB finalizada.")
 
