@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">USB Display</string>
+    <string name="app_name">Screendroid</string>
     <string name="app_subtitle">Monitor secundario USB de baja latencia</string>
     <string name="btn_pc_guide">Guía y Script PC</string>
     <string name="btn_restart_listener">Reiniciar escucha</string>

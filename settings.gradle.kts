@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "USB Display"
+rootProject.name = "Screendroid"
 
 include(":app")

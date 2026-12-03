@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-USB Display Host (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
+Screendroid Host (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
 Transmite el Monitor 2 (por defecto) a tablets Android 4.1/4.2 (API 16+) por cable USB.
 
 Caracteristicas clave:
@@ -1635,7 +1635,7 @@ def connect_transport(args):
 def main():
     enable_windows_dpi_awareness()
 
-    parser = argparse.ArgumentParser(description="USB Display PC Host (Video Multi-Hilo + Cursor + Audio Bidireccional)")
+    parser = argparse.ArgumentParser(description="Screendroid PC Host (Video Multi-Hilo + Cursor + Audio Bidireccional)")
     parser.add_argument("--mode", choices=["adb", "tcp", "udp", "aoa"], default="adb")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=27183)
@@ -1665,7 +1665,7 @@ def main():
     state = MonitorState(args.monitor, local_audio_enabled=not args.no_audio)
     start_live_key_listener(state)
 
-    print("-> USB Display Host listo. Esperando tablet por cable USB...")
+    print("-> Screendroid Host listo. Esperando tablet por cable USB...")
 
     while not state.stop_requested:
         transport = None
