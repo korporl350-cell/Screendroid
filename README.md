@@ -102,7 +102,7 @@ Elige tu sistema operativo. Necesitas instalar el **APK** en tu tablet Android y
 | Archivo | Descripción | Descarga | Ver |
 | :--- | :--- | :---: | :---: |
 | **App Android** (`Screendroid-v1.1.2.apk`) | Instalador para tablet/teléfono (Android 4.1–16) | [![Descargar APK](https://img.shields.io/badge/APK-v1.1.2-00E5FF?style=for-the-badge&logo=android&logoColor=black)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/releases/Screendroid-v1.1.2.apk) | [Archivo](releases/Screendroid-v1.1.2.apk) |
-| **Host PC** (`ScreendroidHost.exe`) | Todo en uno (**incluye `adb.exe`**, sin instalar Python) | [![Descargar EXE](https://img.shields.io/badge/EXE-Windows_x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/korporl350-cell/Screendroid/releases/latest/download/ScreendroidHost.exe) | [Releases](https://github.com/korporl350-cell/Screendroid/releases) |
+| **Host PC** (`ScreendroidHost.exe`) | Todo en uno (**incluye `adb.exe`**, sin instalar Python) | [![Descargar EXE](https://img.shields.io/badge/EXE-Windows_x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/korporl350-cell/Screendroid/releases/download/v1.1.2/ScreendroidHost.exe) | [Releases](https://github.com/korporl350-cell/Screendroid/releases) |
 | **Script Python** (`usb_display_host.py`) | Alternativa editable *(opcional, requiere Python 3.8+)* | [![Descargar PY](https://img.shields.io/badge/Script-.PY-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/app/src/main/assets/pc_host/usb_display_host.py) | [Código](app/src/main/assets/pc_host/usb_display_host.py) |
 
 ### Linux (X11 / Wayland)
@@ -138,7 +138,7 @@ Sigue esta guía en orden para dejar **Screendroid** funcionando en menos de 5 m
 
 ### Paso 1: Prepara tu Computador (Host)
 
-> **Opción rápida Windows (sin instalar Python ni ADB):** descarga **`ScreendroidHost.exe`** desde **[Releases](https://github.com/korporl350-cell/Screendroid/releases/latest)** y haz doble clic (se compila automáticamente en GitHub Actions con `adb.exe` incluido; si Windows SmartScreen avisa la primera vez, pulsa *Más información ➔ Ejecutar de todas formas*). Si prefieres usar el `.py`, sigue los pasos 1–3:
+> **Opción rápida Windows (sin instalar Python ni ADB):** descarga **[`ScreendroidHost.exe`](https://github.com/korporl350-cell/Screendroid/releases/download/v1.1.2/ScreendroidHost.exe)** *(o desde **[Releases](https://github.com/korporl350-cell/Screendroid/releases)**)* y haz doble clic (se compila automáticamente en GitHub Actions con `adb.exe` incluido; si Windows SmartScreen avisa la primera vez, pulsa *Más información ➔ Ejecutar de todas formas*). Si prefieres usar el `.py`, sigue los pasos 1–3:
 
 1. Descarga e instala **[Python 3.8 o superior](https://www.python.org/downloads/)** (en Windows, marca *"Add Python to PATH"* durante la instalación).
 2. Instala **[Android SDK Platform Tools (ADB)](https://developer.android.com/tools/releases/platform-tools)** si aún no tienes el comando `adb` en tu sistema.

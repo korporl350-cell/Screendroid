@@ -28,10 +28,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -127,7 +127,7 @@ jobs:
           Write-Host "OK: ScreendroidHost.exe ($sizeMb MB) | SHA256: $hash"
 
       - name: Upload executable artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ScreendroidHost-windows-x64
           path: |
@@ -141,6 +141,8 @@ jobs:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           GITHUB_REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -157,7 +159,7 @@ jobs:
             }
           }
 
-          Write-Host "Publicando archivos en el release: $tag"
+          Write-Host "Publicando archivos en el release: $tag ($env:GITHUB_REPOSITORY)"
           $assets = @(
             "dist/ScreendroidHost.exe",
             "dist/ScreendroidHost.exe.sha256",
@@ -168,18 +170,47 @@ jobs:
             $assets += $apkPath
           }
 
+          $notes = 'Incluye **ScreendroidHost.exe** para Windows x64 (con Python, librerías y `adb.exe` integrados), **usb_display_host.py** y el **APK Android**. En Windows, si SmartScreen muestra un aviso la primera vez, pulsa *Más información -> Ejecutar de todas formas*.'
+
           $ErrorActionPreference = 'Continue'
-          gh release view $tag *> $null
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = 'Stop'
 
           if ($exists) {
-            gh release upload $tag @assets --clobber
-            if ($LASTEXITCODE -ne 0) { throw "gh release upload fallo" }
+            gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload fallo (exit=$LASTEXITCODE)" }
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --prerelease=false --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit fallo (exit=$LASTEXITCODE)" }
           } else {
             gh release create $tag @assets `
+              --repo $env:GITHUB_REPOSITORY `
+              --target $env:GITHUB_SHA `
               --title "Screendroid $tag" `
               --latest `
-              --notes "Incluye **ScreendroidHost.exe** para Windows x64 (con Python, librerías y ``adb.exe`` integrados), **usb_display_host.py** y el **APK Android**. En Windows, si SmartScreen avisa la primera vez, pulsa *Más información -> Ejecutar de todas formas*."
-            if ($LASTEXITCODE -ne 0) { throw "gh release create fallo" }
+              --notes $notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create fallo (exit=$LASTEXITCODE)" }
           }
+
+          # Verify the release is published, marked Latest, and includes ScreendroidHost.exe
+          $rel = gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName,url,isDraft,isPrerelease,isLatest,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "No se pudo verificar el release $tag" }
+
+          $assetNames = @($rel.assets | ForEach-Object { $_.name })
+          if ($rel.isDraft -or -not ($assetNames -contains "ScreendroidHost.exe")) {
+            throw "Verificacion fallida: isDraft=$($rel.isDraft), assets=$($assetNames -join ', ')"
+          }
+
+          $directUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/ScreendroidHost.exe"
+          $latestUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/ScreendroidHost.exe"
+          Write-Host "Release verificado: $($rel.url) | isLatest=$($rel.isLatest) | assets=$($assetNames -join ', ')"
+          Write-Host "Descarga directa: $directUrl"
+
+          @(
+            "### ScreendroidHost.exe publicado en ``$tag``"
+            ""
+            "- **Release:** $($rel.url) (``isLatest=$($rel.isLatest)``, ``isDraft=$($rel.isDraft)``)"
+            "- **Descarga directa ($tag):** $directUrl"
+            "- **Descarga directa (latest):** $latestUrl"
+            "- **Archivos adjuntos:** $($assetNames -join ', ')"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
