@@ -102,7 +102,7 @@ Elige tu sistema operativo. Necesitas instalar el **APK** en tu tablet Android y
 | Archivo | Descripción | Descarga | Ver |
 | :--- | :--- | :---: | :---: |
 | **App Android** (`Screendroid-v1.1.2.apk`) | Instalador para tablet/teléfono (Android 4.1–16) | [![Descargar APK](https://img.shields.io/badge/APK-v1.1.2-00E5FF?style=for-the-badge&logo=android&logoColor=black)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/releases/Screendroid-v1.1.2.apk) | [Archivo](releases/Screendroid-v1.1.2.apk) |
-| **Host PC** (`ScreendroidHost.exe`) | Todo en uno (**incluye `adb.exe`**, sin instalar Python) | [![Descargar EXE](https://img.shields.io/badge/EXE-Windows_x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/korporl350-cell/Screendroid/releases/download/v1.1.2/ScreendroidHost.exe) | [Releases](https://github.com/korporl350-cell/Screendroid/releases) |
+| **Host PC** (`ScreendroidHost.exe`) | **Interfaz gráfica** con monitor FPS/resolución/Mbps, botones y **`adb.exe` incluido** | [![Descargar EXE](https://img.shields.io/badge/EXE-Windows_x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/korporl350-cell/Screendroid/releases/download/v1.1.2/ScreendroidHost.exe) | [Releases](https://github.com/korporl350-cell/Screendroid/releases) |
 | **Script Python** (`usb_display_host.py`) | Alternativa editable *(opcional, requiere Python 3.8+)* | [![Descargar PY](https://img.shields.io/badge/Script-.PY-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/app/src/main/assets/pc_host/usb_display_host.py) | [Código](app/src/main/assets/pc_host/usb_display_host.py) |
 
 ### Linux (X11 / Wayland)

@@ -467,14 +467,55 @@ def parse_resolution(res_str: str) -> tuple:
         return (-1, -1)
 
 
+_WIN_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+
+def _safe_stdout_flush():
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+
+def detect_monitors_summary() -> list:
+    """Returns a quick list of active OS monitors for UI previews without opening a stream."""
+    try:
+        import mss
+        sct = create_mss(mss)
+        try:
+            raw = sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors
+            out = []
+            for idx, m in enumerate(raw, start=1):
+                role = "Principal" if (m["left"] == 0 and m["top"] == 0) else "Secundario"
+                out.append({
+                    "index": idx,
+                    "width": int(m["width"]),
+                    "height": int(m["height"]),
+                    "left": int(m["left"]),
+                    "top": int(m["top"]),
+                    "role": role,
+                })
+            return out
+        finally:
+            try:
+                sct.close()
+            except Exception:
+                pass
+    except Exception:
+        return []
+
+
 class MonitorState:
-    """Tracks active monitor selection, tablet dimensions, codec/FPS toggles, and bidirectional audio toggles/status."""
+    """Tracks active monitor selection, tablet dimensions, codec/FPS toggles, bidirectional audio status, and optional GUI telemetry bridge."""
     def __init__(
         self,
         initial_idx: int,
         local_audio_enabled: bool = True,
         local_win_volume_enabled: bool = True,
         initial_fps: int = 60,
+        telemetry_callback=None,
+        initial_quality=None,
     ):
         self.lock = threading.Lock()
         self.requested_idx = initial_idx
@@ -482,6 +523,7 @@ class MonitorState:
         self.codec_toggle_requested = False
         self.target_fps = max(1, min(240, int(initial_fps)))
         self.fps_change_requested = False
+        self.quality_override = None if initial_quality is None else max(10, min(95, int(initial_quality)))
         self.tablet_w = 1280
         self.tablet_h = 800
         self.tablet_info_updated = False
@@ -493,6 +535,29 @@ class MonitorState:
         self.audio_out_status = "Inicializando..." if local_audio_enabled else "Desactivado (--no-audio)"
         self.mic_in_status = "En espera (activa 'Micrófono' en tablet)"
         self.stop_requested = False
+        self.telemetry_callback = telemetry_callback
+
+    def emit_telemetry(self, event_type: str, **data):
+        cb = self.telemetry_callback
+        if cb is not None:
+            try:
+                cb(event_type, data)
+            except Exception:
+                pass
+
+    def _emit_audio_snapshot(self):
+        with self.lock:
+            payload = {
+                "audio_on": self.local_audio_enabled and self.remote_audio_enabled,
+                "local_audio": self.local_audio_enabled,
+                "remote_audio": self.remote_audio_enabled,
+                "win_vol_sync": self.local_win_volume_enabled and self.remote_win_volume_enabled,
+                "local_win_vol": self.local_win_volume_enabled,
+                "mic_on": self.remote_mic_enabled,
+                "audio_status": self.audio_out_status,
+                "mic_status": self.mic_in_status,
+            }
+        self.emit_telemetry("audio", **payload)
 
     def get_index(self) -> int:
         with self.lock:
@@ -501,6 +566,7 @@ class MonitorState:
     def set_index(self, idx: int):
         with self.lock:
             self.requested_idx = idx
+        self.emit_telemetry("monitor_selected", index=idx)
 
     def request_rescan(self):
         with self.lock:
@@ -528,19 +594,39 @@ class MonitorState:
 
     def set_target_fps(self, fps: int) -> bool:
         clamped = max(15, min(240, int(fps)))
+        changed = False
         with self.lock:
             if clamped != self.target_fps:
                 self.target_fps = clamped
                 self.fps_change_requested = True
-                return True
-            return False
+                changed = True
+        if changed:
+            self.emit_telemetry("target_fps", target_fps=clamped)
+        return changed
 
     def cycle_target_fps(self) -> int:
         with self.lock:
             nxt = 90 if self.target_fps < 85 else (120 if self.target_fps < 115 else 60)
             self.target_fps = nxt
             self.fps_change_requested = True
-            return nxt
+        self.emit_telemetry("target_fps", target_fps=nxt)
+        return nxt
+
+    def get_quality_override(self):
+        with self.lock:
+            return self.quality_override
+
+    def set_quality_override(self, quality) -> bool:
+        val = None if quality is None else max(10, min(95, int(quality)))
+        changed = False
+        with self.lock:
+            if val != self.quality_override:
+                self.quality_override = val
+                self.fps_change_requested = True
+                changed = True
+        if changed:
+            self.emit_telemetry("quality", quality=val)
+        return changed
 
     def consume_fps_change(self) -> bool:
         with self.lock:
@@ -551,12 +637,16 @@ class MonitorState:
     def toggle_local_audio(self) -> bool:
         with self.lock:
             self.local_audio_enabled = not self.local_audio_enabled
-            return self.local_audio_enabled
+            val = self.local_audio_enabled
+        self._emit_audio_snapshot()
+        return val
 
     def toggle_local_win_volume(self) -> bool:
         with self.lock:
             self.local_win_volume_enabled = not self.local_win_volume_enabled
-            return self.local_win_volume_enabled
+            val = self.local_win_volume_enabled
+        self._emit_audio_snapshot()
+        return val
 
     def is_audio_out_active(self) -> bool:
         with self.lock:
@@ -572,14 +662,17 @@ class MonitorState:
             self.remote_mic_enabled = mic_on
             if win_vol_sync is not None:
                 self.remote_win_volume_enabled = bool(win_vol_sync)
+        self._emit_audio_snapshot()
 
     def set_audio_status(self, text: str):
         with self.lock:
             self.audio_out_status = text
+        self._emit_audio_snapshot()
 
     def set_mic_status(self, text: str):
         with self.lock:
             self.mic_in_status = text
+        self._emit_audio_snapshot()
 
     def get_audio_summary(self) -> tuple:
         with self.lock:
@@ -602,6 +695,7 @@ class MonitorState:
 def print_monitors_banner(monitors: list, active_idx: int, tablet_w: int, tablet_h: int, state: MonitorState):
     audio_out_status, mic_in_status = state.get_audio_summary()
     win_vol_txt = "Sync" if state.is_win_volume_sync_active() else "Fijo 100%"
+    mon_summary = []
     print("\n" + "=" * 72)
     print(f"  USB DISPLAY HOST | Tablet detectada: {tablet_w}x{tablet_h}")
     print("=" * 72)
@@ -609,6 +703,14 @@ def print_monitors_banner(monitors: list, active_idx: int, tablet_w: int, tablet
         role = "Principal" if (m["left"] == 0 and m["top"] == 0) else "Secundario extendido"
         tag = "  <-- ACTIVO" if idx == active_idx else ""
         print(f"  [{idx}] Monitor {idx}: {m['width']}x{m['height']} en ({m['left']}, {m['top']}) [{role}]{tag}")
+        mon_summary.append({
+            "index": idx,
+            "width": int(m["width"]),
+            "height": int(m["height"]),
+            "left": int(m["left"]),
+            "top": int(m["top"]),
+            "role": "Principal" if (m["left"] == 0 and m["top"] == 0) else "Secundario",
+        })
     print("-" * 72)
     print(f"  Audio PC -> Tablet : {audio_out_status} | Vol.Win: {win_vol_txt}")
     print(f"  Mic Tablet -> PC   : {mic_in_status}")
@@ -619,6 +721,13 @@ def print_monitors_banner(monitors: list, active_idx: int, tablet_w: int, tablet
     else:
         print(f"\n  Transmitiendo Monitor {active_idx} con puntero visible.")
         print(f"  Teclas: [1..{len(monitors)}] monitor | [F] fps | [C] codec | [A] audio | [W] vol.Windows | [R] reescanear | [Q] salir.")
+    state.emit_telemetry(
+        "monitors",
+        monitors=mon_summary,
+        active=active_idx,
+        tablet_w=tablet_w,
+        tablet_h=tablet_h,
+    )
 
 
 def start_live_key_listener(state: MonitorState):
@@ -2403,6 +2512,17 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
             print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
             print(f"-> Pipeline Video: {backend_name.upper()} x{num_workers} hilos | calidad={quality} | objetivo={fps} FPS")
+            state.emit_telemetry(
+                "pipeline",
+                codec="MJPEG",
+                detail=f"MJPEG {backend_name.upper()} x{num_workers}",
+                quality=quality,
+                workers=num_workers,
+                target_fps=fps,
+                width=target_w,
+                height=target_h,
+                monitor=active_idx,
+            )
             if turbo_note and backend_name != "turbojpeg":
                 print("   (Nota: PyTurboJPEG no encontro turbojpeg.dll en Windows; usando respaldo rapido)")
             _send_ctrl(transport, pack_config(2, target_w, target_h, fps))
@@ -2594,13 +2714,29 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             frames += 1
             total_bytes += len(pkt)
             now = time.perf_counter()
-            if now - t_stat >= 2.0:
-                real_fps = frames / (now - t_stat)
-                mbps = (total_bytes * 8) / ((now - t_stat) * 1_000_000)
+            stat_interval = 0.5 if state.telemetry_callback is not None else 2.0
+            if now - t_stat >= stat_interval:
+                dt = max(1e-6, now - t_stat)
+                real_fps = frames / dt
+                mbps = (total_bytes * 8) / (dt * 1_000_000)
                 dropped = transport.consume_dropped_video() if hasattr(transport, "consume_dropped_video") else 0
-                drop_txt = f" | descartados={dropped}" if dropped > 0 else ""
-                print(f"\r[Monitor {active_idx}] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
-                sys.stdout.flush()
+                if state.telemetry_callback is not None:
+                    state.emit_telemetry(
+                        "stats",
+                        fps=real_fps,
+                        mbps=mbps,
+                        width=target_w,
+                        height=target_h,
+                        monitor=active_idx,
+                        dropped=dropped,
+                        codec="MJPEG",
+                        detail=f"MJPEG {backend_name.upper()} · Q{quality}",
+                        target_fps=fps,
+                    )
+                else:
+                    drop_txt = f" | descartados={dropped}" if dropped > 0 else ""
+                    print(f"\r[Monitor {active_idx}] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
+                    _safe_stdout_flush()
                 frames = 0
                 total_bytes = 0
                 t_stat = now
@@ -2633,6 +2769,7 @@ def check_ffmpeg_h264_usable() -> bool:
             capture_output=True,
             text=True,
             timeout=3,
+            creationflags=_WIN_SUBPROCESS_FLAGS,
         )
         return res.returncode == 0 and ("libx264" in res.stdout or "h264" in res.stdout)
     except Exception:
@@ -2803,7 +2940,23 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
             "-flush_packets", "1",
             "-f", "h264", "pipe:1"
         ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_WIN_SUBPROCESS_FLAGS,
+        )
+        state.emit_telemetry(
+            "pipeline",
+            codec="H264",
+            detail=f"H.264 ffmpeg · {bitrate}",
+            bitrate=bitrate,
+            target_fps=fps,
+            width=target_w,
+            height=target_h,
+            monitor=active_idx,
+        )
         feed_box = LatestFrameMailbox()
         reconfigure_requested = [False]
         codec_switch_requested = [False]
@@ -2936,13 +3089,29 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                     frames += 1
                     total_sent_frames += 1
                     now = time.perf_counter()
-                    if now - t_stat >= 2.0:
-                        real_fps = frames / (now - t_stat)
-                        mbps = (total_bytes * 8) / ((now - t_stat) * 1_000_000)
+                    stat_interval = 0.5 if state.telemetry_callback is not None else 2.0
+                    if now - t_stat >= stat_interval:
+                        dt = max(1e-6, now - t_stat)
+                        real_fps = frames / dt
+                        mbps = (total_bytes * 8) / (dt * 1_000_000)
                         dropped = transport.consume_dropped_video() if hasattr(transport, "consume_dropped_video") else 0
-                        drop_txt = f" | omitidos={dropped}" if dropped > 0 else ""
-                        print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
-                        sys.stdout.flush()
+                        if state.telemetry_callback is not None:
+                            state.emit_telemetry(
+                                "stats",
+                                fps=real_fps,
+                                mbps=mbps,
+                                width=target_w,
+                                height=target_h,
+                                monitor=active_idx,
+                                dropped=dropped,
+                                codec="H264",
+                                detail=f"H.264 ffmpeg · {bitrate}",
+                                target_fps=fps,
+                            )
+                        else:
+                            drop_txt = f" | omitidos={dropped}" if dropped > 0 else ""
+                            print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
+                            _safe_stdout_flush()
                         frames = 0
                         total_bytes = 0
                         t_stat = now
@@ -3105,6 +3274,7 @@ def connect_transport(args):
                 capture_output=True,
                 text=True,
                 cwd=adb_dir,
+                creationflags=_WIN_SUBPROCESS_FLAGS,
             )
         except subprocess.TimeoutExpired:
             raise RuntimeError("adb forward tardo mas de 12s en responder")
@@ -3120,9 +3290,7 @@ def connect_transport(args):
         return AoaTransport()
 
 
-def main():
-    enable_windows_dpi_awareness()
-
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Screendroid PC Host (Video Multi-Hilo + Cursor + Audio Bidireccional)")
     parser.add_argument("--mode", choices=["adb", "tcp", "udp", "aoa"], default="adb")
     parser.add_argument("--host", default="127.0.0.1")
@@ -3142,34 +3310,39 @@ def main():
     parser.add_argument("--mic-device", type=int, default=None, help="Indice de dispositivo de salida audio para microfono tablet")
     parser.add_argument("--mic-wav", default=None, help="Guardar audio del microfono de la tablet en archivo .wav")
     parser.add_argument("--list-audio", action="store_true", help="Listar dispositivos de audio disponibles y salir")
-    args = parser.parse_args()
+    return parser
 
-    if args.list_audio:
-        list_audio_devices()
-        return
 
-    print_startup_banner()
+def run_host(args, state: MonitorState = None, enable_key_listener: bool = True, show_banner: bool = True):
+    if show_banner:
+        print_startup_banner()
 
     initial_fps = 120 if args.preset_120 else max(15, min(240, int(args.fps)))
     max_w, max_h = parse_resolution(args.target_res)
     h264_available = check_ffmpeg_h264_usable()
     # --codec auto defaults to MJPEG Turbo for universal Android 4.1+ compatibility and lowest latency;
-    # users can opt into H.264 via --codec h264 or press [C] live in the console.
+    # users can opt into H.264 via --codec h264 or toggle live ([C] / GUI button).
     use_h264_default = (args.codec == "h264")
     if args.codec == "h264" and not h264_available:
         print("[Aviso] --codec h264 solicitado pero ffmpeg con libx264 no responde; usando MJPEG Turbo si falla.")
     match_res = not args.no_match_res
 
-    state = MonitorState(
-        args.monitor,
-        local_audio_enabled=not args.no_audio,
-        local_win_volume_enabled=not args.no_win_volume,
-        initial_fps=initial_fps,
-    )
-    start_live_key_listener(state)
+    if state is None:
+        state = MonitorState(
+            args.monitor,
+            local_audio_enabled=not args.no_audio,
+            local_win_volume_enabled=not args.no_win_volume,
+            initial_fps=initial_fps,
+            initial_quality=args.quality,
+        )
+    if enable_key_listener:
+        start_live_key_listener(state)
 
-    print("-> Screendroid Host v1.1.2 listo. Esperando tablet por cable USB...")
+    state.emit_telemetry("capabilities", h264_available=h264_available, mode=args.mode, port=args.port, host=args.host)
+    state.emit_telemetry("status", state="waiting", message=f"Esperando tablet ({args.mode.upper()})...")
+    print(f"-> Screendroid Host v1.1.2 listo. Esperando tablet ({args.mode.upper()})...")
 
+    last_wait_msg = None
     with WindowsHighResTimer(1):
         while not state.stop_requested:
             raw_transport = None
@@ -3178,6 +3351,8 @@ def main():
             session_stop = threading.Event()
             try:
                 raw_transport = connect_transport(args)
+                last_wait_msg = None
+                state.emit_telemetry("status", state="connected", message=f"Conectado por {args.mode.upper()}")
                 transport = PrioritizedTransport(raw_transport, stop_event=session_stop)
                 injector = TouchInjector({"left": 0, "top": 0, "width": 1280, "height": 800})
                 mic_receiver = TabletMicReceiver(state, args.mic_out, args.mic_device, args.mic_wav)
@@ -3195,8 +3370,11 @@ def main():
                 h264_failures = 0
                 while not state.stop_requested and not session_stop.is_set():
                     cur_fps = state.get_target_fps()
+                    user_q = state.get_quality_override()
+                    if user_q is None:
+                        user_q = args.quality
                     eff_quality, eff_bitrate = resolve_effective_quality_and_bitrate(
-                        cur_fps, args.quality, args.bitrate, args.preset_120
+                        cur_fps, user_q, args.bitrate, args.preset_120
                     )
                     if use_h264:
                         audio_ready.wait(timeout=1.2)
@@ -3225,8 +3403,10 @@ def main():
                                 h264_available = True
                                 h264_failures = 0
                                 use_h264 = True
+                                state.emit_telemetry("capabilities", h264_available=True, mode=args.mode, port=args.port, host=args.host)
                             else:
                                 print("\n[Aviso] ffmpeg con libx264 no disponible en PATH; permaneciendo en MJPEG Turbo.")
+                                state.emit_telemetry("notice", message="ffmpeg (libx264) no esta instalado; continuando en MJPEG Turbo.")
                         elif reason == "reconfigure":
                             continue
                         elif reason == "stopped":
@@ -3238,9 +3418,19 @@ def main():
             except Exception as exc:
                 if state.stop_requested:
                     break
-                print(f"\r[Esperando USB ({args.mode})] {exc} — reintentando en 1.5s...   ", end="")
-                sys.stdout.flush()
-                time.sleep(1.5)
+                msg = str(exc)
+                state.emit_telemetry("status", state="waiting", message=f"Esperando ({args.mode.upper()}): {msg}")
+                if state.telemetry_callback is not None:
+                    if msg != last_wait_msg:
+                        print(f"[Esperando ({args.mode.upper()})] {msg} — reintentando...")
+                        last_wait_msg = msg
+                else:
+                    print(f"\r[Esperando USB ({args.mode})] {msg} — reintentando en 1.5s...   ", end="")
+                    _safe_stdout_flush()
+                for _ in range(15):
+                    if state.stop_requested:
+                        break
+                    time.sleep(0.1)
             finally:
                 session_stop.set()
                 if mic_receiver is not None:
@@ -3251,7 +3441,20 @@ def main():
                 elif raw_transport is not None:
                     raw_transport.close()
 
+    state.emit_telemetry("status", state="stopped", message="Transmision detenida")
     print("\nTransmision USB finalizada.")
+
+
+def main():
+    enable_windows_dpi_awareness()
+    parser = build_arg_parser()
+    args = parser.parse_args()
+
+    if args.list_audio:
+        list_audio_devices()
+        return
+
+    run_host(args)
 
 
 if __name__ == "__main__":
