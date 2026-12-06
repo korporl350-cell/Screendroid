@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller mss pillow pynput pyaudiowpatch numpy opencv-python-headless PyTurboJPEG
+          pip install pyinstaller pyinstaller-hooks-contrib customtkinter mss pillow pynput pyaudiowpatch numpy opencv-python-headless PyTurboJPEG
 
       - name: Download official Android Platform-Tools (adb.exe)
         shell: pwsh
@@ -93,13 +93,14 @@ jobs:
             --name ScreendroidHost `
             --icon build_exe/screendroid.ico `
             --paths app/src/main/assets/pc_host `
+            --collect-all customtkinter `
             --add-data "build_exe/screendroid.ico;." `
             --add-binary "build_exe/platform-tools/adb.exe;platform-tools" `
             --add-binary "build_exe/platform-tools/AdbWinApi.dll;platform-tools" `
             --add-binary "build_exe/platform-tools/AdbWinUsbApi.dll;platform-tools" `
             --hidden-import usb_display_host `
+            --hidden-import customtkinter `
             --hidden-import tkinter `
-            --hidden-import tkinter.scrolledtext `
             --hidden-import PIL.Image `
             --hidden-import PIL.ImageTk `
             --hidden-import pynput.mouse._win32 `
@@ -129,13 +130,13 @@ jobs:
           }
           $smoke = Get-Content $smokeJson -Raw | ConvertFrom-Json
           Write-Host "Smoke test JSON: $(Get-Content $smokeJson -Raw)"
-          if (-not $smoke.ok -or -not $smoke.adb_found -or -not $smoke.has_preset_120 -or $null -eq $smoke.tkinter_version) {
+          if (-not $smoke.ok -or -not $smoke.adb_found -or -not $smoke.has_preset_120 -or $null -eq $smoke.ctk_version -or $null -eq $smoke.tkinter_version) {
             throw "Smoke test reporto fallo en componentes integrados"
           }
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ScreendroidHost.exe" | Out-File -FilePath "dist\ScreendroidHost.exe.sha256" -Encoding ascii -NoNewline
           $sizeMb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
-          Write-Host "OK: ScreendroidHost.exe GUI ($sizeMb MB) | Tk=$($smoke.tkinter_version) | SHA256: $hash"
+          Write-Host "OK: ScreendroidHost.exe GUI ($sizeMb MB) | CTk=$($smoke.ctk_version) | Tk=$($smoke.tkinter_version) | SHA256: $hash"
 
       - name: Upload executable artifact
         uses: actions/upload-artifact@v6
