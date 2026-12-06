@@ -1,0 +1,158 @@
+name: Build Windows Host (.exe)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag de Release existente o nuevo donde adjuntar el .exe (opcional, ej: v1.1.2)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    name: Build ScreendroidHost.exe (x64 + adb.exe)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python host dependencies and PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller mss pillow pynput pyaudiowpatch numpy opencv-python-headless PyTurboJPEG
+
+      - name: Download official Android Platform-Tools (adb.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = "$env:RUNNER_TEMP\platform-tools-windows.zip"
+          $extractDir = "$env:RUNNER_TEMP\platform-tools-extract"
+          $bundleDir = "build_exe\platform-tools"
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+
+          Invoke-WebRequest `
+            -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" `
+            -OutFile $zipPath `
+            -UseBasicParsing
+
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          foreach ($file in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")) {
+            $src = Join-Path "$extractDir\platform-tools" $file
+            if (-not (Test-Path $src)) {
+              throw "Archivo requerido no encontrado en platform-tools: $file"
+            }
+            Copy-Item -Path $src -Destination (Join-Path $bundleDir $file) -Force
+          }
+
+          Write-Host "Platform-Tools empaquetados:"
+          Get-ChildItem $bundleDir | Format-Table Name, Length -AutoSize
+
+      - name: Generate Windows icon (.ico) from app icon
+        shell: pwsh
+        run: |
+          python -c "
+          import os
+          from PIL import Image
+          os.makedirs('build_exe', exist_ok=True)
+          src = 'app/src/main/res/drawable/usb_display_icon_1796215405553.jpg'
+          img = Image.open(src).convert('RGBA')
+          img.save('build_exe/screendroid.ico', format='ICO', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])
+          print('Icon generated: build_exe/screendroid.ico')
+          "
+
+      - name: Compile ScreendroidHost.exe with PyInstaller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --onefile `
+            --console `
+            --name ScreendroidHost `
+            --icon build_exe/screendroid.ico `
+            --add-binary "build_exe/platform-tools/adb.exe;platform-tools" `
+            --add-binary "build_exe/platform-tools/AdbWinApi.dll;platform-tools" `
+            --add-binary "build_exe/platform-tools/AdbWinUsbApi.dll;platform-tools" `
+            --hidden-import pynput.mouse._win32 `
+            --hidden-import pynput.keyboard._win32 `
+            --hidden-import mss.windows `
+            --hidden-import pyaudiowpatch `
+            --hidden-import cv2 `
+            --hidden-import numpy `
+            --hidden-import PIL.Image `
+            --exclude-module tkinter `
+            --exclude-module matplotlib `
+            --exclude-module scipy `
+            --exclude-module pytest `
+            app/src/main/assets/pc_host/usb_display_host.py
+
+      - name: Smoke test ScreendroidHost.exe and compute SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "dist\ScreendroidHost.exe"
+          if (-not (Test-Path $exe)) {
+            throw "No se genero dist\ScreendroidHost.exe"
+          }
+          $helpOut = & $exe --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch '--preset-120') {
+            Write-Host $helpOut
+            throw "Smoke test de ScreendroidHost.exe fallo (exit=$LASTEXITCODE)"
+          }
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ScreendroidHost.exe" | Out-File -FilePath "dist\ScreendroidHost.exe.sha256" -Encoding ascii -NoNewline
+          $sizeMb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "OK: ScreendroidHost.exe ($sizeMb MB) | SHA256: $hash"
+
+      - name: Upload executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreendroidHost-windows-x64
+          path: |
+            dist/ScreendroidHost.exe
+            dist/ScreendroidHost.exe.sha256
+          retention-days: 90
+
+      - name: Attach ScreendroidHost.exe to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:INPUT_RELEASE_TAG -ne "") { $env:INPUT_RELEASE_TAG.Trim() } else { $env:REF_NAME }
+          Write-Host "Publicando ScreendroidHost.exe en el release: $tag"
+
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($exists) {
+            gh release upload $tag "dist/ScreendroidHost.exe" "dist/ScreendroidHost.exe.sha256" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload fallo" }
+          } else {
+            gh release create $tag `
+              "dist/ScreendroidHost.exe" `
+              "dist/ScreendroidHost.exe.sha256" `
+              --title "Screendroid $tag" `
+              --notes "Incluye **ScreendroidHost.exe** para Windows x64 (con Python, librerías y ``adb.exe`` integrados). En el primer inicio, si Windows SmartScreen avisa, pulsa *Más información -> Ejecutar de todas formas*."
+            if ($LASTEXITCODE -ne 0) { throw "gh release create fallo" }
+          }

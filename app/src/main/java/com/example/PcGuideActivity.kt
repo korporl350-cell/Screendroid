@@ -73,7 +73,7 @@ class PcGuideActivity : Activity() {
 
         tvOsGuideBody.text = when (index) {
             0 -> """
-                WINDOWS 10 / 11 — Monitor 2 por defecto y Modo Turbo (v1.1.1)
+                WINDOWS 10 / 11 — Monitor 2 por defecto y Modo Turbo (v1.1.2)
 
                 1. Activa un Monitor 2 real en Windows (obligatorio si solo ves tu pantalla):
                    • Si ya tienes un 2.º monitor o adaptador HDMI dummy: pulsa Win + P y elige "Extender".
@@ -88,7 +88,7 @@ class PcGuideActivity : Activity() {
                    • Por ADB Forward (recomendado para Android 4.1/4.2):
                      python usb_display_host.py --mode adb
                      (Transmite Monitor 2 + Audio del PC sincronizado al volumen/mute nativo de Windows + recibe el micrófono de la tablet).
-                     En vivo pulsa [A] para silenciar audio o [W] para activar/desactivar sincronización de volumen Windows.
+                     En vivo pulsa [C] para cambiar MJPEG/H.264, [A] para silenciar audio o [W] para activar/desactivar sincronización de volumen Windows.
 
                    • Por USB Tethering / RNDIS (sin ADB):
                      python usb_display_host.py --mode tcp --host <IP_USB> --port $port

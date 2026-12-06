@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Screendroid Host v1.1.1 (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
+Screendroid Host v1.1.2 (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
 Autor    : KorCore Sym
 Licencia : GNU General Public License v3.0 (GPLv3)
 Repo     : https://github.com/korporl350-cell/Screendroid
@@ -51,6 +51,7 @@ TYPE_DISPLAY_INFO = 0x11
 TYPE_MIC_CONFIG = 0x12
 TYPE_MIC_PCM = 0x13
 TYPE_AUDIO_CTRL = 0x14
+TYPE_VIDEO_CTRL = 0x15
 TYPE_DISCONNECT = 0x7F
 
 FLAG_CODEC_CONFIG = 0x01
@@ -325,10 +326,10 @@ def find_windows_device_name(monitor_rect: dict):
     return matched_name[0]
 
 
-def try_match_windows_monitor_resolution(monitor_rect: dict, tablet_w: int, tablet_h: int):
+def try_match_windows_monitor_resolution(monitor_rect: dict, tablet_w: int, tablet_h: int, target_fps: int = 60):
     """
-    On Windows 10/11, attempts to switch Monitor 2's resolution to match the tablet's
-    native resolution or exact aspect ratio so there are zero black bars and zero stretching.
+    On Windows 10/11, attempts to switch Monitor 2's resolution (and refresh rate when
+    target_fps > 60) to match the tablet's aspect ratio / high-refresh goal.
     Returns (device_name, original_devmode) if changed, else None.
     """
     if sys.platform != "win32" or tablet_w <= 0 or tablet_h <= 0:
@@ -346,9 +347,12 @@ def try_match_windows_monitor_resolution(monitor_rect: dict, tablet_w: int, tabl
     if not ctypes.windll.user32.EnumDisplaySettingsW(dev_name, ENUM_CURRENT_SETTINGS, ctypes.byref(orig_dm)):
         return None
 
+    want_high_hz = target_fps > 60
+    cur_hz = int(orig_dm.dmDisplayFrequency) if orig_dm.dmDisplayFrequency else 60
     cur_ratio = orig_dm.dmPelsWidth / float(max(1, orig_dm.dmPelsHeight))
     tab_ratio = tablet_w / float(max(1, tablet_h))
-    if abs(cur_ratio - tab_ratio) <= 0.03 and orig_dm.dmPelsWidth <= 1366:
+    ratio_ok = abs(cur_ratio - tab_ratio) <= 0.03 and orig_dm.dmPelsWidth <= 1366
+    if ratio_ok and (not want_high_hz or cur_hz >= target_fps - 2):
         return None
 
     best_dm = None
@@ -370,7 +374,13 @@ def try_match_windows_monitor_resolution(monitor_rect: dict, tablet_w: int, tabl
         if diff > cur_diff + 0.01 and not (dm.dmPelsWidth == tablet_w and dm.dmPelsHeight == tablet_h):
             continue
         size_penalty = abs(int(dm.dmPelsWidth) - pref_w) + abs(int(dm.dmPelsHeight) - pref_h)
-        score = diff * 10000.0 + size_penalty * 0.25
+        mode_hz = int(dm.dmDisplayFrequency) if dm.dmDisplayFrequency else 60
+        if want_high_hz:
+            # Prefer refresh rates meeting or closest below target_fps without bloating resolution
+            hz_penalty = abs(mode_hz - target_fps) * 18.0 if mode_hz >= target_fps else (target_fps - mode_hz) * 45.0
+        else:
+            hz_penalty = 0.0 if mode_hz >= 59 else (60 - mode_hz) * 15.0
+        score = diff * 10000.0 + size_penalty * 0.25 + hz_penalty
         if score < best_score:
             best_score = score
             best_dm = _DEVMODEW()
@@ -378,15 +388,22 @@ def try_match_windows_monitor_resolution(monitor_rect: dict, tablet_w: int, tabl
 
     if best_dm is None:
         return None
-    if best_dm.dmPelsWidth == orig_dm.dmPelsWidth and best_dm.dmPelsHeight == orig_dm.dmPelsHeight:
+    best_hz = int(best_dm.dmDisplayFrequency) if best_dm.dmDisplayFrequency else cur_hz
+    same_res = (best_dm.dmPelsWidth == orig_dm.dmPelsWidth and best_dm.dmPelsHeight == orig_dm.dmPelsHeight)
+    same_hz = (best_hz == cur_hz)
+    if same_res and (not want_high_hz or same_hz or best_hz <= cur_hz):
         return None
 
     DM_PELSWIDTH = 0x00080000
     DM_PELSHEIGHT = 0x00100000
+    DM_DISPLAYFREQUENCY = 0x00400000
     best_dm.dmFields |= (DM_PELSWIDTH | DM_PELSHEIGHT)
+    if want_high_hz and best_dm.dmDisplayFrequency >= 60:
+        best_dm.dmFields |= DM_DISPLAYFREQUENCY
     res = ctypes.windll.user32.ChangeDisplaySettingsExW(dev_name, ctypes.byref(best_dm), None, 0, None)
     if res == 0:
-        print(f"\n-> Monitor secundario ajustado en Windows a {best_dm.dmPelsWidth}x{best_dm.dmPelsHeight} (para tablet {tablet_w}x{tablet_h}).")
+        hz_txt = f" @ {best_hz}Hz" if best_hz > 0 else ""
+        print(f"\n-> Monitor secundario ajustado en Windows a {best_dm.dmPelsWidth}x{best_dm.dmPelsHeight}{hz_txt} (para tablet {tablet_w}x{tablet_h}).")
         return (dev_name, orig_dm)
     return None
 
@@ -451,11 +468,20 @@ def parse_resolution(res_str: str) -> tuple:
 
 
 class MonitorState:
-    """Tracks active monitor selection, tablet dimensions, and bidirectional audio toggles/status."""
-    def __init__(self, initial_idx: int, local_audio_enabled: bool = True, local_win_volume_enabled: bool = True):
+    """Tracks active monitor selection, tablet dimensions, codec/FPS toggles, and bidirectional audio toggles/status."""
+    def __init__(
+        self,
+        initial_idx: int,
+        local_audio_enabled: bool = True,
+        local_win_volume_enabled: bool = True,
+        initial_fps: int = 60,
+    ):
         self.lock = threading.Lock()
         self.requested_idx = initial_idx
         self.rescan_requested = False
+        self.codec_toggle_requested = False
+        self.target_fps = max(1, min(240, int(initial_fps)))
+        self.fps_change_requested = False
         self.tablet_w = 1280
         self.tablet_h = 800
         self.tablet_info_updated = False
@@ -484,6 +510,42 @@ class MonitorState:
         with self.lock:
             flag = self.rescan_requested
             self.rescan_requested = False
+            return flag
+
+    def request_codec_toggle(self):
+        with self.lock:
+            self.codec_toggle_requested = True
+
+    def consume_codec_toggle(self) -> bool:
+        with self.lock:
+            flag = self.codec_toggle_requested
+            self.codec_toggle_requested = False
+            return flag
+
+    def get_target_fps(self) -> int:
+        with self.lock:
+            return self.target_fps
+
+    def set_target_fps(self, fps: int) -> bool:
+        clamped = max(15, min(240, int(fps)))
+        with self.lock:
+            if clamped != self.target_fps:
+                self.target_fps = clamped
+                self.fps_change_requested = True
+                return True
+            return False
+
+    def cycle_target_fps(self) -> int:
+        with self.lock:
+            nxt = 90 if self.target_fps < 85 else (120 if self.target_fps < 115 else 60)
+            self.target_fps = nxt
+            self.fps_change_requested = True
+            return nxt
+
+    def consume_fps_change(self) -> bool:
+        with self.lock:
+            flag = self.fps_change_requested
+            self.fps_change_requested = False
             return flag
 
     def toggle_local_audio(self) -> bool:
@@ -550,12 +612,13 @@ def print_monitors_banner(monitors: list, active_idx: int, tablet_w: int, tablet
     print("-" * 72)
     print(f"  Audio PC -> Tablet : {audio_out_status} | Vol.Win: {win_vol_txt}")
     print(f"  Mic Tablet -> PC   : {mic_in_status}")
+    print(f"  Objetivo FPS       : {state.get_target_fps()} FPS" + (" (Experimental alta tasa)" if state.get_target_fps() > 60 else ""))
     if len(monitors) == 1:
         print("\n  [AVISO] Windows solo detecta 1 monitor activo (usando Monitor 1).")
         print("  Pulsa Win + P -> 'Extender' y luego pulsa [R] aqui para activar Monitor 2.")
     else:
         print(f"\n  Transmitiendo Monitor {active_idx} con puntero visible.")
-        print(f"  Teclas: [1..{len(monitors)}] monitor | [A] audio ON/OFF | [W] vol.Windows | [R] reescanear | [Q] salir.")
+        print(f"  Teclas: [1..{len(monitors)}] monitor | [F] fps | [C] codec | [A] audio | [W] vol.Windows | [R] reescanear | [Q] salir.")
 
 
 def start_live_key_listener(state: MonitorState):
@@ -570,6 +633,12 @@ def start_live_key_listener(state: MonitorState):
         elif ch == "r":
             state.set_index(2)
             state.request_rescan()
+        elif ch == "f":
+            nxt = state.cycle_target_fps()
+            print(f"\n-> Cambiando objetivo a {nxt} FPS...")
+        elif ch == "c":
+            state.request_codec_toggle()
+            print("\n-> Cambiando codec de video (MJPEG <-> H.264)...")
         elif ch == "a":
             on = state.toggle_local_audio()
             print(f"\n-> Audio PC -> Tablet: {'ACTIVO' if on else 'SILENCIADO'}")
@@ -1711,9 +1780,8 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
             vol_reader = WindowsEndpointVolumeReader(enabled=state.is_win_volume_sync_active())
             out_ch = 2 if src_ch >= 2 else 1
             dev_name = loopback_dev.get("name", "Windows Audio")
-            vol_tag = " | Vol Windows: Sync" if vol_reader.available else ""
             state.set_audio_status(
-                f"ACTIVO -> {dev_name} ({src_rate}Hz {fmt_label} -> {TARGET_ANDROID_AUDIO_RATE}Hz PCM{vol_tag})"
+                f"ACTIVO -> {dev_name} ({src_rate}Hz {fmt_label} -> {TARGET_ANDROID_AUDIO_RATE}Hz PCM)"
             )
             stream.start_stream()
 
@@ -1766,8 +1834,7 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
             speaker = sc_mod.default_speaker()
             mic = sc_mod.get_microphone(id=str(speaker.name), include_loopback=True)
             vol_reader = WindowsEndpointVolumeReader(enabled=state.is_win_volume_sync_active())
-            vol_tag = " | Vol Windows: Sync" if vol_reader.available else ""
-            state.set_audio_status(f"ACTIVO (soundcard) -> {speaker.name} @ {TARGET_ANDROID_AUDIO_RATE}Hz{vol_tag}")
+            state.set_audio_status(f"ACTIVO (soundcard) -> {speaker.name} @ {TARGET_ANDROID_AUDIO_RATE}Hz")
             sent_cfg = False
             if state.is_audio_out_active():
                 _send_ctrl(transport, pack_audio_config(TARGET_ANDROID_AUDIO_RATE, 2, 16))
@@ -1835,6 +1902,10 @@ def start_backchannel_and_ping(transport, injector: TouchInjector, state: Monito
                         elif pkt_type == TYPE_AUDIO_CTRL and len(payload) >= 2:
                             win_vol = (payload[2] != 0) if len(payload) >= 3 else None
                             state.set_remote_audio_ctrl(payload[0] != 0, payload[1] != 0, win_vol)
+                        elif pkt_type == TYPE_VIDEO_CTRL and len(payload) >= 1:
+                            req_fps = int(payload[0])
+                            if 15 <= req_fps <= 240 and state.set_target_fps(req_fps):
+                                print(f"\n-> Tablet solicito objetivo de {req_fps} FPS; reconfigurando pipeline...")
                     except Exception:
                         # Isolate non-fatal handler error so touch/mic backchannel stays alive
                         continue
@@ -1870,6 +1941,12 @@ def build_fast_jpeg_backend():
         from turbojpeg import TurboJPEG, TJPF_BGRX, TJPF_RGB, TJSAMP_420
         candidates = [None]
         if sys.platform == "win32":
+            meipass = getattr(sys, "_MEIPASS", None)
+            exe_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+            if exe_dir:
+                candidates.append(os.path.join(exe_dir, "turbojpeg.dll"))
+            if meipass:
+                candidates.append(os.path.join(meipass, "turbojpeg.dll"))
             candidates.extend([
                 r"C:\libjpeg-turbo64\bin\turbojpeg.dll",
                 r"C:\libjpeg-turbo-gcc64\bin\turbojpeg.dll",
@@ -2105,7 +2182,7 @@ def print_startup_banner():
  |_|\_\___/|_|   \____\___/|_|  \___| |____/ \__, |_| |_| |_|
                                              |___/
 ======================================================================
-  SCREENDROID HOST v1.1.1  |  Autor: KorCore Sym
+  SCREENDROID HOST v1.1.2  |  Autor: KorCore Sym
   Licencia : GNU General Public License v3.0 (GPLv3)
   Repo     : https://github.com/korporl350-cell/Screendroid
 ======================================================================
@@ -2202,6 +2279,56 @@ def _send_h264_pkt(transport, pkt: bytes, is_config: bool = False, is_keyframe: 
         transport.send(pkt)
 
 
+def sleep_until_deadline(next_frame_t: float, interval: float, high_fps: bool) -> float:
+    """
+    Precise frame pacer. For >60 FPS uses hybrid sleep + brief spin-wait on the last
+    1.6ms to eliminate Windows timer wake jitter (allowing steady 90/120 FPS).
+    """
+    now = time.perf_counter()
+    remaining = next_frame_t - now
+    if remaining > 0:
+        if high_fps:
+            coarse = remaining - 0.0016
+            if coarse > 0:
+                time.sleep(coarse)
+            while time.perf_counter() < next_frame_t:
+                pass
+        else:
+            time.sleep(remaining)
+    elif remaining < -interval * 2.0:
+        return now
+    return next_frame_t
+
+
+def select_h264_level(width: int, height: int, fps: int) -> str:
+    """Keeps Baseline 3.0 for legacy API 16 <=60 FPS; raises to 4.2 for >60 FPS or >720p."""
+    if fps > 60 or (width * height) > (1280 * 720):
+        return "4.2"
+    return "3.0"
+
+
+def resolve_effective_quality_and_bitrate(fps: int, user_quality, user_bitrate, preset_120: bool) -> tuple:
+    """Chooses balanced MJPEG quality and H.264 bitrate when not overridden explicitly on CLI."""
+    if user_quality is not None:
+        q = max(1, min(100, int(user_quality)))
+    elif preset_120 or fps >= 115:
+        q = 38
+    elif fps >= 85:
+        q = 44
+    else:
+        q = 50
+
+    if user_bitrate is not None:
+        br = str(user_bitrate)
+    elif preset_120 or fps >= 115:
+        br = "6000k"
+    elif fps >= 85:
+        br = "4500k"
+    else:
+        br = "2500k"
+    return (q, br)
+
+
 def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, max_w: int, max_h: int, fps: int, quality: int, match_res: bool, audio_ready_event: threading.Event = None, stop_event: threading.Event = None):
     import mss
     from PIL import Image
@@ -2209,14 +2336,23 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
     resampling_ns = getattr(Image, "Resampling", Image)
     resample_filter = getattr(resampling_ns, "BILINEAR", getattr(resampling_ns, "BOX"))
     backend_name, backend_obj, backend_meta, turbo_note = build_fast_jpeg_backend()
-    # Allow 2 workers with per-thread TurboJPEG so CPU resize overlaps libjpeg-turbo SIMD encoding
-    num_workers = 2 if backend_name == "turbojpeg" else (1 if backend_name == "opencv" else min(4, max(2, (os.cpu_count() or 2))))
+    cpu_cnt = os.cpu_count() or 2
+    high_fps = fps > 60
+    # Scale worker count at >60 FPS so SIMD JPEG encoding overlaps 8.3ms capture budget
+    if backend_name == "turbojpeg":
+        num_workers = min(4, max(2, cpu_cnt)) if high_fps else 2
+    elif backend_name == "opencv":
+        num_workers = 2 if high_fps else 1
+    else:
+        num_workers = min(6 if high_fps else 4, max(2, cpu_cnt))
     thread_local = threading.local()
 
     interval = 1.0 / max(1, fps)
     raw_mailbox = LatestFrameMailbox()
     pkt_mailbox = LatestOrderedPacketMailbox()
     capture_err = [None]
+    codec_switch_requested = [False]
+    reconfigure_requested = [False]
 
     def _is_stopped() -> bool:
         return state.stop_requested or (stop_event is not None and stop_event.is_set())
@@ -2256,8 +2392,9 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             active_idx, monitor_rect, monitors = resolve_active_monitor(sct, state.get_index())
 
             if match_res:
-                saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h)
+                saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h, target_fps=fps)
                 if saved_win_mode:
+                    time.sleep(0.18)
                     sct.close()
                     sct = create_mss(mss)
                     active_idx, monitor_rect, monitors = resolve_active_monitor(sct, active_idx)
@@ -2272,6 +2409,12 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
 
             next_frame_t = time.perf_counter()
             while not _is_stopped() and not raw_mailbox.closed:
+                if state.consume_codec_toggle():
+                    codec_switch_requested[0] = True
+                    break
+                if state.consume_fps_change():
+                    reconfigure_requested[0] = True
+                    break
                 new_tw, new_th, tab_updated = state.consume_tablet_size()
                 desired = state.get_index()
                 rescan = state.consume_rescan()
@@ -2284,8 +2427,9 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                     sct = create_mss(mss)
                     active_idx, monitor_rect, monitors = resolve_active_monitor(sct, desired)
                     if match_res:
-                        saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h)
+                        saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h, target_fps=fps)
                         if saved_win_mode:
+                            time.sleep(0.18)
                             sct.close()
                             sct = create_mss(mss)
                             active_idx, monitor_rect, monitors = resolve_active_monitor(sct, active_idx)
@@ -2301,12 +2445,7 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                 raw_mailbox.put((seq, shot.bgra, shot.size, monitor_rect["width"], monitor_rect["height"], target_w, target_h, active_idx, cursor))
 
                 next_frame_t += interval
-                now = time.perf_counter()
-                sleep_for = next_frame_t - now
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
-                elif sleep_for < -interval * 2.0:
-                    next_frame_t = now
+                next_frame_t = sleep_until_deadline(next_frame_t, interval, high_fps)
         except Exception as exc:
             capture_err[0] = exc
         finally:
@@ -2470,6 +2609,11 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
             raise capture_err[0]
         if hasattr(transport, "raise_if_broken"):
             transport.raise_if_broken()
+        if codec_switch_requested[0]:
+            return "switch_codec"
+        if reconfigure_requested[0]:
+            return "reconfigure"
+        return "stopped"
     finally:
         raw_mailbox.close()
         pkt_mailbox.close()
@@ -2511,10 +2655,101 @@ def _find_annexb_start(buf: bytearray, pos: int = 0):
     return -1, 0
 
 
+class H264AccessUnitAssembler:
+    """
+    Reassembles Annex-B H.264 NAL units into complete Access Units (1 full frame per packet)
+    and pairs SPS+PPS into a single codec-config packet. Prevents multi-slice encoders from
+    inflating FPS (e.g. 4 slices x 60fps = 240fps) or causing PrioritizedTransport to drop
+    earlier slices of the same IDR keyframe.
+    """
+
+    def __init__(self, single_slice: bool = True):
+        self.single_slice = single_slice
+        self._pending_sps = None
+        self._pending_pps = None
+        self._au_buf = bytearray()
+        self._au_is_idr = False
+
+    def _flush_au(self, out: list):
+        if self._au_buf:
+            out.append(("frame", self._au_is_idr, bytes(self._au_buf)))
+            self._au_buf.clear()
+            self._au_is_idr = False
+
+    def _flush_pending_csd(self, out: list):
+        if self._pending_sps and self._pending_pps:
+            out.append(("csd", self._pending_sps + self._pending_pps))
+            self._pending_sps = None
+            self._pending_pps = None
+        elif self._pending_sps:
+            out.append(("csd", self._pending_sps))
+            self._pending_sps = None
+        elif self._pending_pps:
+            out.append(("csd", self._pending_pps))
+            self._pending_pps = None
+
+    def push_nal(self, raw_nal: bytes) -> list:
+        out = []
+        if len(raw_nal) <= 4:
+            return out
+        nal_type = raw_nal[4] & 0x1F
+        if nal_type in (6, 12):
+            # Skip SEI and filler NAL units (saves bandwidth and avoids Android 4.x MediaCodec quirks)
+            return out
+        if nal_type == 9:
+            # Access Unit Delimiter marks end of previous frame
+            self._flush_au(out)
+            return out
+        if nal_type == 7:
+            self._flush_au(out)
+            self._pending_sps = raw_nal
+            self._pending_pps = None
+            return out
+        if nal_type == 8:
+            self._flush_au(out)
+            self._pending_pps = raw_nal
+            if self._pending_sps is not None:
+                self._flush_pending_csd(out)
+            return out
+        if nal_type in (1, 5):
+            # In H.264 slice_header, first_mb_in_slice is ue(v); MSB=1 means value 0 (first slice of frame)
+            is_first_slice = (len(raw_nal) > 5) and ((raw_nal[5] & 0x80) != 0)
+            if not is_first_slice:
+                self.single_slice = False
+            if self._pending_sps or self._pending_pps:
+                self._flush_au(out)
+                self._flush_pending_csd(out)
+            if self.single_slice and is_first_slice:
+                self._flush_au(out)
+                out.append(("frame", nal_type == 5, raw_nal))
+                return out
+            if is_first_slice and self._au_buf:
+                self._flush_au(out)
+            self._au_buf.extend(raw_nal)
+            if nal_type == 5:
+                self._au_is_idr = True
+            return out
+        return out
+
+    def flush(self) -> list:
+        out = []
+        self._flush_pending_csd(out)
+        self._flush_au(out)
+        return out
+
+
+def align_h264_dimensions(width: int, height: int) -> tuple:
+    """Aligns dimensions to 16-pixel macroblock boundaries for legacy Android MediaCodec stability."""
+    w = max(16, int(width) & ~15)
+    h = max(16, int(height) & ~15)
+    return (w, h)
+
+
 def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, max_w: int, max_h: int, fps: int, bitrate: str, match_res: bool, stop_event: threading.Event = None) -> str:
     """
-    Streams zero-latency H.264 via ffmpeg piped rawvideo -> Annex-B NAL parser -> tablet MediaCodec.
-    Returns exit status: 'reconfigure', 'stopped', 'encoder_failed', or 'transport_error'.
+    Streams zero-latency single-slice H.264 via ffmpeg piped rawvideo -> Annex-B Access Unit
+    assembler -> tablet MediaCodec.
+    Returns: 'reconfigure', 'switch_codec', 'stopped', 'encoder_failed', or 'transport_error'.
     """
     import mss
 
@@ -2533,8 +2768,9 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
         active_idx, monitor_rect, monitors = resolve_active_monitor(sct, state.get_index())
 
         if match_res:
-            saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h)
+            saved_win_mode = try_match_windows_monitor_resolution(monitor_rect, tablet_w, tablet_h, target_fps=fps)
             if saved_win_mode:
+                time.sleep(0.18)
                 sct.close()
                 sct = create_mss(mss)
                 active_idx, monitor_rect, monitors = resolve_active_monitor(sct, active_idx)
@@ -2543,28 +2779,35 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
         sct = None
 
         injector.update_rect(monitor_rect)
-        target_w, target_h = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
+        raw_tw, raw_th = compute_effective_target(monitor_rect, max_w, max_h, tablet_w, tablet_h)
+        target_w, target_h = align_h264_dimensions(raw_tw, raw_th)
         print_monitors_banner(monitors, active_idx, tablet_w, tablet_h, state)
         _send_ctrl(transport, pack_config(1, target_w, target_h, fps))
 
         ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+        gop_size = str(max(15, fps))
+        h264_level = select_h264_level(target_w, target_h, fps)
+        x264_params = "slices=1:sliced-threads=0:repeat-headers=1:annexb=1:aud=0:scenecut=0:rc-lookahead=0:sync-lookahead=0"
         cmd = [
             ffmpeg_bin, "-hide_banner", "-loglevel", "error",
             "-f", "rawvideo", "-pix_fmt", "bgr0",
             "-s", f"{monitor_rect['width']}x{monitor_rect['height']}",
             "-r", str(fps), "-i", "pipe:0",
             "-vf", f"scale={target_w}:{target_h}:flags=fast_bilinear",
-            "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0",
+            "-c:v", "libx264", "-profile:v", "baseline", "-level", h264_level,
             "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-tune", "zerolatency",
-            "-bf", "0", "-threads", "4",
+            "-x264-params", x264_params,
+            "-bf", "0", "-threads", "1",
             "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate,
-            "-g", str(max(fps, fps * 2)),
+            "-g", gop_size, "-keyint_min", gop_size,
             "-flush_packets", "1",
             "-f", "h264", "pipe:1"
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         feed_box = LatestFrameMailbox()
         reconfigure_requested = [False]
+        codec_switch_requested = [False]
+        grab_failed = [False]
 
         def drain_stderr():
             try:
@@ -2587,6 +2830,12 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
             fail_streak = 0
             try:
                 while proc.poll() is None and not _is_stopped() and not feed_box.closed:
+                    if state.consume_codec_toggle():
+                        codec_switch_requested[0] = True
+                        break
+                    if state.consume_fps_change():
+                        reconfigure_requested[0] = True
+                        break
                     _, _, tab_changed = state.consume_tablet_size()
                     rescan = state.consume_rescan()
                     if state.get_index() != active_idx or tab_changed or rescan:
@@ -2599,7 +2848,10 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                             fail_streak = 0
                         except Exception:
                             fail_streak += 1
-                            if fail_streak >= 5 or _is_stopped():
+                            if fail_streak >= 5:
+                                grab_failed[0] = True
+                                break
+                            if _is_stopped():
                                 break
                             time.sleep(0.12)
                             try:
@@ -2622,12 +2874,10 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                     feed_box.put(frame_bytes)
 
                     next_frame_t += interval
-                    now = time.perf_counter()
-                    sleep_for = next_frame_t - now
-                    if sleep_for > 0:
-                        time.sleep(sleep_for)
-                    elif sleep_for < -interval * 2.0:
-                        next_frame_t = now
+                    next_frame_t = sleep_until_deadline(next_frame_t, interval, fps > 60)
+            except Exception as exc:
+                stderr_lines.append(f"captura: {exc}")
+                grab_failed[0] = True
             finally:
                 if gdi_cap is not None:
                     gdi_cap.close()
@@ -2664,59 +2914,44 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
         write_thread.start()
 
         buf = bytearray()
-        pending_csd = bytearray()
+        assembler = H264AccessUnitAssembler(single_slice=True)
         frames = 0
         total_sent_frames = 0
         total_bytes = 0
         t_stat = time.perf_counter()
 
-        def _emit_nal(raw_nal: bytes):
+        def _dispatch_events(events: list):
             nonlocal frames, total_sent_frames, total_bytes, t_stat
-            if len(raw_nal) <= 4:
-                return
-            nal_type = raw_nal[4] & 0x1F
-            if nal_type in (7, 8):
-                # Pair SPS + PPS into a single CSD packet so Android MediaCodec never drops SPS
-                pending_csd.extend(raw_nal)
-                if nal_type == 8:
-                    csd_bytes = bytes(pending_csd)
-                    pending_csd.clear()
-                    pkt = pack_packet(TYPE_H264_NAL, FLAG_CODEC_CONFIG, csd_bytes)
+            for ev in events:
+                if ev[0] == "csd":
+                    pkt = pack_packet(TYPE_H264_NAL, FLAG_CODEC_CONFIG, ev[1])
                     _send_h264_pkt(transport, pkt, is_config=True)
                     total_bytes += len(pkt)
-                return
+                else:
+                    is_kf, au_bytes = ev[1], ev[2]
+                    flags = FLAG_KEYFRAME if is_kf else 0
+                    pkt = pack_packet(TYPE_H264_NAL, flags, au_bytes)
+                    _send_h264_pkt(transport, pkt, is_keyframe=is_kf)
+                    total_bytes += len(pkt)
+                    frames += 1
+                    total_sent_frames += 1
+                    now = time.perf_counter()
+                    if now - t_stat >= 2.0:
+                        real_fps = frames / (now - t_stat)
+                        mbps = (total_bytes * 8) / ((now - t_stat) * 1_000_000)
+                        dropped = transport.consume_dropped_video() if hasattr(transport, "consume_dropped_video") else 0
+                        drop_txt = f" | omitidos={dropped}" if dropped > 0 else ""
+                        print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
+                        sys.stdout.flush()
+                        frames = 0
+                        total_bytes = 0
+                        t_stat = now
 
-            if pending_csd:
-                csd_bytes = bytes(pending_csd)
-                pending_csd.clear()
-                csd_pkt = pack_packet(TYPE_H264_NAL, FLAG_CODEC_CONFIG, csd_bytes)
-                _send_h264_pkt(transport, csd_pkt, is_config=True)
-                total_bytes += len(csd_pkt)
-
-            is_kf = (nal_type == 5)
-            flags = FLAG_KEYFRAME if is_kf else 0
-            pkt = pack_packet(TYPE_H264_NAL, flags, raw_nal)
-            _send_h264_pkt(transport, pkt, is_keyframe=is_kf)
-            total_bytes += len(pkt)
-            if nal_type in (1, 5):
-                frames += 1
-                total_sent_frames += 1
-                now = time.perf_counter()
-                if now - t_stat >= 2.0:
-                    real_fps = frames / (now - t_stat)
-                    mbps = (total_bytes * 8) / ((now - t_stat) * 1_000_000)
-                    dropped = transport.consume_dropped_video() if hasattr(transport, "consume_dropped_video") else 0
-                    drop_txt = f" | omitidos={dropped}" if dropped > 0 else ""
-                    print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
-                    sys.stdout.flush()
-                    frames = 0
-                    total_bytes = 0
-                    t_stat = now
-
+        read_stdout = getattr(proc.stdout, "read1", proc.stdout.read)
         while not _is_stopped():
             if hasattr(transport, "raise_if_broken"):
                 transport.raise_if_broken()
-            chunk = proc.stdout.read(16384)
+            chunk = read_stdout(65536)
             if not chunk:
                 break
             buf.extend(chunk)
@@ -2730,12 +2965,13 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                 nal_body = bytes(buf[first + sc_len1:second])
                 del buf[:second]
                 if nal_body:
-                    _emit_nal(b"\x00\x00\x00\x01" + nal_body)
+                    _dispatch_events(assembler.push_nal(b"\x00\x00\x00\x01" + nal_body))
 
         # Flush trailing NAL if EOF reached cleanly
         first, sc_len1 = _find_annexb_start(buf, 0)
         if first >= 0 and len(buf) > first + sc_len1:
-            _emit_nal(b"\x00\x00\x00\x01" + bytes(buf[first + sc_len1:]))
+            _dispatch_events(assembler.push_nal(b"\x00\x00\x00\x01" + bytes(buf[first + sc_len1:])))
+        _dispatch_events(assembler.flush())
 
         feed_box.close()
         grab_thread.join(timeout=0.8)
@@ -2745,9 +2981,11 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
             return "transport_error"
         if _is_stopped():
             return "stopped"
+        if codec_switch_requested[0]:
+            return "switch_codec"
         if reconfigure_requested[0]:
             return "reconfigure"
-        if total_sent_frames == 0 or (proc.poll() is not None and proc.returncode != 0):
+        if grab_failed[0] or total_sent_frames == 0 or (proc.poll() is not None and proc.returncode != 0):
             if stderr_lines:
                 print(f"\n[H.264] ffmpeg reporto: {' | '.join(stderr_lines)}")
             return "encoder_failed"
@@ -2781,15 +3019,67 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
         restore_windows_monitor_resolution(saved_win_mode)
 
 
+def _stage_bundled_platform_tools(src_dir: str):
+    """
+    Copies bundled adb.exe + WinUSB DLLs from PyInstaller's temporary _MEIPASS folder
+    into a persistent %LOCALAPPDATA%\\Screendroid\\platform-tools cache so the background
+    adb daemon never locks _MEIxxxx cleanup when ScreendroidHost.exe exits.
+    """
+    src_adb = os.path.join(src_dir, "adb.exe")
+    if not os.path.isfile(src_adb):
+        return None
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if not local_app:
+        return src_adb
+    cache_dir = os.path.join(local_app, "Screendroid", "platform-tools")
+    cached_adb = os.path.join(cache_dir, "adb.exe")
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        for fname in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
+            src_f = os.path.join(src_dir, fname)
+            dst_f = os.path.join(cache_dir, fname)
+            if not os.path.isfile(src_f):
+                continue
+            if os.path.isfile(dst_f) and os.path.getsize(dst_f) == os.path.getsize(src_f):
+                continue
+            try:
+                shutil.copy2(src_f, dst_f)
+            except PermissionError:
+                # Existing adb.exe daemon is already running from cache_dir — keep using it.
+                pass
+        if os.path.isfile(cached_adb):
+            return cached_adb
+    except Exception:
+        pass
+    return src_adb
+
+
 def find_adb_executable():
-    """Finds adb in PATH or standard Windows Android SDK / platform-tools folders."""
+    """Finds adb in PATH, bundled PyInstaller platform-tools, next to the exe, or Android SDK."""
     found = shutil.which("adb")
     if found:
         return found
     if sys.platform == "win32":
+        exe_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+        local_candidates = [
+            os.path.join(exe_dir, "adb.exe"),
+            os.path.join(exe_dir, "platform-tools", "adb.exe"),
+        ]
+        for cand in local_candidates:
+            if cand and os.path.isfile(cand):
+                return cand
+
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            for sub in (os.path.join(meipass, "platform-tools"), meipass):
+                staged = _stage_bundled_platform_tools(sub)
+                if staged:
+                    return staged
+
         local_app = os.environ.get("LOCALAPPDATA", "")
         user_prof = os.environ.get("USERPROFILE", "")
         candidates = [
+            os.path.join(local_app, "Screendroid", "platform-tools", "adb.exe"),
             os.path.join(local_app, "Android", "Sdk", "platform-tools", "adb.exe"),
             os.path.join(user_prof, "AppData", "Local", "Android", "Sdk", "platform-tools", "adb.exe"),
             r"C:\Android\platform-tools\adb.exe",
@@ -2805,17 +3095,19 @@ def connect_transport(args):
     if args.mode == "adb":
         adb_bin = find_adb_executable()
         if not adb_bin:
-            raise RuntimeError("No se encontro 'adb' en PATH ni en Android SDK (instala Android Platform-Tools)")
+            raise RuntimeError("No se encontro 'adb' en PATH ni incluido en platform-tools (instala Android Platform-Tools)")
         try:
+            adb_dir = os.path.dirname(adb_bin) or None
             subprocess.run(
                 [adb_bin, "forward", f"tcp:{args.port}", f"tcp:{args.port}"],
                 check=True,
-                timeout=5,
+                timeout=12,
                 capture_output=True,
                 text=True,
+                cwd=adb_dir,
             )
         except subprocess.TimeoutExpired:
-            raise RuntimeError("adb forward tardo mas de 5s en responder")
+            raise RuntimeError("adb forward tardo mas de 12s en responder")
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or exc.stdout or "").strip() or "sin dispositivo ADB autorizado"
             raise RuntimeError(f"adb forward fallo ({detail})")
@@ -2839,9 +3131,10 @@ def main():
     parser.add_argument("--target-res", default="auto", help="auto (usa resolucion de tablet), 1280x800, 1024x600, native")
     parser.add_argument("--no-match-res", action="store_true", help="No cambiar resolucion de Monitor 2 en Windows")
     parser.add_argument("--codec", choices=["auto", "mjpeg", "h264"], default="auto")
-    parser.add_argument("--fps", type=int, default=60)
-    parser.add_argument("--quality", type=int, default=50, help="Calidad Turbo MJPEG (1-100, menor=mas FPS)")
-    parser.add_argument("--bitrate", default="2500k", help="Bitrate H.264")
+    parser.add_argument("--fps", type=int, default=60, help="Objetivo de FPS (15-240; prueba 90 o 120 en modo experimental)")
+    parser.add_argument("--preset-120", action="store_true", help="Activa perfil experimental 120 FPS (calidad MJPEG 38 / H.264 6000k)")
+    parser.add_argument("--quality", type=int, default=None, help="Calidad Turbo MJPEG (1-100, menor=mas FPS; por defecto 50 o 38 en 120 FPS)")
+    parser.add_argument("--bitrate", default=None, help="Bitrate H.264 (por defecto 2500k o 6000k en 120 FPS)")
     parser.add_argument("--no-audio", action="store_true", help="Desactivar salida de audio del PC hacia la tablet")
     parser.add_argument("--no-win-volume", action="store_true", help="Ignorar control de volumen/mute nativo de Windows (siempre 100%%)")
     parser.add_argument("--audio-device", type=int, default=None, help="Indice de dispositivo Windows a capturar hacia la tablet")
@@ -2857,9 +3150,13 @@ def main():
 
     print_startup_banner()
 
+    initial_fps = 120 if args.preset_120 else max(15, min(240, int(args.fps)))
     max_w, max_h = parse_resolution(args.target_res)
-    use_h264_default = (args.codec == "h264") or (args.codec == "auto" and check_ffmpeg_h264_usable())
-    if args.codec == "h264" and not check_ffmpeg_h264_usable():
+    h264_available = check_ffmpeg_h264_usable()
+    # --codec auto defaults to MJPEG Turbo for universal Android 4.1+ compatibility and lowest latency;
+    # users can opt into H.264 via --codec h264 or press [C] live in the console.
+    use_h264_default = (args.codec == "h264")
+    if args.codec == "h264" and not h264_available:
         print("[Aviso] --codec h264 solicitado pero ffmpeg con libx264 no responde; usando MJPEG Turbo si falla.")
     match_res = not args.no_match_res
 
@@ -2867,10 +3164,11 @@ def main():
         args.monitor,
         local_audio_enabled=not args.no_audio,
         local_win_volume_enabled=not args.no_win_volume,
+        initial_fps=initial_fps,
     )
     start_live_key_listener(state)
 
-    print("-> Screendroid Host v1.1.1 listo. Esperando tablet por cable USB...")
+    print("-> Screendroid Host v1.1.2 listo. Esperando tablet por cable USB...")
 
     with WindowsHighResTimer(1):
         while not state.stop_requested:
@@ -2896,13 +3194,19 @@ def main():
                 use_h264 = use_h264_default
                 h264_failures = 0
                 while not state.stop_requested and not session_stop.is_set():
+                    cur_fps = state.get_target_fps()
+                    eff_quality, eff_bitrate = resolve_effective_quality_and_bitrate(
+                        cur_fps, args.quality, args.bitrate, args.preset_120
+                    )
                     if use_h264:
                         audio_ready.wait(timeout=1.2)
-                        print("-> Encoder: H.264 Hardware Zero-Latency (ffmpeg)")
+                        print(f"-> Encoder: H.264 Single-Slice Zero-Latency (ffmpeg | {cur_fps} FPS | {eff_bitrate})")
                         reason = stream_h264_turbo(
-                            transport, state, injector, max_w, max_h, args.fps, args.bitrate, match_res, session_stop
+                            transport, state, injector, max_w, max_h, cur_fps, eff_bitrate, match_res, session_stop
                         )
-                        if reason == "encoder_failed":
+                        if reason == "switch_codec":
+                            use_h264 = False
+                        elif reason == "encoder_failed":
                             h264_failures += 1
                             if args.codec == "auto" or h264_failures >= 2:
                                 print("\n-> Respaldo automatico a MJPEG Turbo para asegurar imagen fluida...")
@@ -2913,9 +3217,20 @@ def main():
                         elif reason == "stopped":
                             break
                     else:
-                        stream_mjpeg_turbo(
-                            transport, state, injector, max_w, max_h, args.fps, args.quality, match_res, audio_ready, session_stop
+                        reason = stream_mjpeg_turbo(
+                            transport, state, injector, max_w, max_h, cur_fps, eff_quality, match_res, audio_ready, session_stop
                         )
+                        if reason == "switch_codec":
+                            if h264_available or check_ffmpeg_h264_usable():
+                                h264_available = True
+                                h264_failures = 0
+                                use_h264 = True
+                            else:
+                                print("\n[Aviso] ffmpeg con libx264 no disponible en PATH; permaneciendo en MJPEG Turbo.")
+                        elif reason == "reconfigure":
+                            continue
+                        elif reason == "stopped":
+                            break
 
             except KeyboardInterrupt:
                 state.stop_requested = True
@@ -2940,4 +3255,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as _fatal_exc:
+        print(f"\n[ERROR] {_fatal_exc}")
+        if getattr(sys, "frozen", False) and sys.stdin is not None and sys.stdin.isatty():
+            try:
+                input("\nPulsa ENTER para cerrar...")
+            except EOFError:
+                pass
+        sys.exit(1)

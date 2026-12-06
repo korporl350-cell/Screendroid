@@ -57,8 +57,29 @@
     <string name="tab_macos">macOS</string>
     <string name="script_header">Script acompañante (usb_display_host.py)</string>
 
+    <string name="section_high_fps">120 FPS</string>
+    <string name="high_fps_title">120 FPS</string>
+    <string name="high_fps_subtitle">Exploración experimental y diagnóstico de refresco</string>
+    <string name="high_fps_card_title">Modo 120 FPS (Experimental)</string>
+    <string name="high_fps_open_btn">Abrir 120 FPS</string>
+    <string name="high_fps_label_prefer_panel">Forzar tasa máxima del panel en pantalla (API 23+)</string>
+    <string name="high_fps_btn_60">60 FPS</string>
+    <string name="high_fps_btn_90">90 FPS</string>
+    <string name="high_fps_btn_120">120 FPS</string>
+    <string name="high_fps_btn_measure">Medir Hz reales (2s)</string>
+    <string name="high_fps_btn_measuring">Midiendo VSync…</string>
+    <string name="high_fps_btn_copy_mjpeg">Copiar MJPEG 120</string>
+    <string name="high_fps_btn_copy_h264">Copiar H.264 120</string>
+    <string name="high_fps_btn_back">Volver</string>
+    <string name="high_fps_btn_open_monitor">Probar en monitor</string>
+    <string name="high_fps_measure_idle">Pulsa el botón para medir los intervalos VSync reales de tu pantalla durante 2 segundos.</string>
+    <string name="high_fps_section_target">Tasa objetivo (sincronizada con PC)</string>
+    <string name="high_fps_section_vsync">Prueba real de refresco (VSync)</string>
+    <string name="high_fps_section_bandwidth">Ancho de banda USB estimado</string>
+    <string name="high_fps_section_pc">Comandos y requisitos en PC (Windows)</string>
+
     <string name="section_about">Acerca de y Licencia</string>
-    <string name="about_version">Screendroid v1.1.1</string>
+    <string name="about_version">Screendroid v1.1.2</string>
     <string name="about_author">Autor / Empresa: KorCore Sym</string>
     <string name="about_license">Licencia: GNU General Public License v3.0 (GPLv3)</string>
     <string name="about_repo">Repositorio: https://github.com/korporl350-cell/Screendroid</string>

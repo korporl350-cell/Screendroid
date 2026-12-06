@@ -55,6 +55,8 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     private var lastScaleMode = ScaleMode.FIT
     private var lastCodec = CodecType.NONE
     private var lastSurfaceFormat = PixelFormat.UNKNOWN
+    private var lastAppliedTargetFps = 0
+    private var lastAppliedPreferHighRefresh = false
     private var lastTwoFingerY = 0f
 
     private val autoHideOsdRunnable = Runnable {
@@ -68,6 +70,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         val settings = sessionManager.getSettings()
 
         applyRequestedOrientation()
+        applyHighRefreshHint(settings.targetFps, settings.preferHighRefreshDisplay)
         if (settings.keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
@@ -84,7 +87,9 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
     override fun onResume() {
         super.onResume()
+        val s = sessionManager.getSettings()
         applyRequestedOrientation()
+        applyHighRefreshHint(maxOf(s.targetFps, sessionManager.getStatus().targetFps), s.preferHighRefreshDisplay)
         applyImmersiveMode()
         sessionManager.startListening()
         sessionManager.checkExistingAccessories()
@@ -398,14 +403,30 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             tvFpsOverlay.visibility = View.VISIBLE
         }
         val fps = status.fps
+        val target = status.targetFps.coerceAtLeast(30)
         val latencyTxt = if (status.latencyMs > 0) " · ${status.latencyMs} ms" else ""
-        tvFpsOverlay.text = "${fps} FPS$latencyTxt"
+        val targetSuffix = if (target > 60) "/$target" else ""
+        tvFpsOverlay.text = "${fps}${targetSuffix} FPS$latencyTxt"
         val colorRes = when {
-            fps >= 45 -> R.color.status_green
-            fps >= 25 -> R.color.accent_cyan
+            fps >= (target * 0.75f).toInt() -> R.color.status_green
+            fps >= (target * 0.42f).toInt() -> R.color.accent_cyan
             else -> R.color.status_amber
         }
         tvFpsOverlay.setTextColor(resources.getColor(colorRes))
+    }
+
+    private fun applyHighRefreshHint(targetFps: Int, preferHighRefresh: Boolean, forceSurface: Boolean = false) {
+        val clamped = targetFps.coerceIn(30, 240)
+        if (clamped != lastAppliedTargetFps || preferHighRefresh != lastAppliedPreferHighRefresh) {
+            lastAppliedTargetFps = clamped
+            lastAppliedPreferHighRefresh = preferHighRefresh
+            HighRefreshHelper.applyWindowRefreshRate(this, window, clamped, preferHighRefresh)
+            if (::videoSurface.isInitialized) {
+                HighRefreshHelper.applySurfaceFrameRate(videoSurface.holder.surface, clamped, preferHighRefresh)
+            }
+        } else if (forceSurface && ::videoSurface.isInitialized) {
+            HighRefreshHelper.applySurfaceFrameRate(videoSurface.holder.surface, clamped, preferHighRefresh)
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -519,10 +540,14 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     // --- SurfaceHolder.Callback ---
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        val s = sessionManager.getSettings()
+        applyHighRefreshHint(maxOf(s.targetFps, sessionManager.getStatus().targetFps), s.preferHighRefreshDisplay, forceSurface = true)
         sessionManager.attachSurface(holder)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        val s = sessionManager.getSettings()
+        applyHighRefreshHint(maxOf(s.targetFps, sessionManager.getStatus().targetFps), s.preferHighRefreshDisplay, forceSurface = true)
         sessionManager.attachSurface(holder)
     }
 
@@ -541,7 +566,11 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             videoSurface.visibility = desiredSurfaceVis
         }
 
-        val scaleMode = sessionManager.getSettings().scaleMode
+        val currentSettings = sessionManager.getSettings()
+        val desiredFps = if (streamingActive) maxOf(currentSettings.targetFps, status.targetFps) else currentSettings.targetFps
+        applyHighRefreshHint(desiredFps, currentSettings.preferHighRefreshDisplay)
+
+        val scaleMode = currentSettings.scaleMode
         if (status.videoWidth != lastVideoWidth ||
             status.videoHeight != lastVideoHeight ||
             scaleMode != lastScaleMode ||
@@ -557,10 +586,16 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         val res = if (status.videoWidth > 0) "${status.videoWidth}x${status.videoHeight}" else "--"
         val audioOut = if (status.audioSampleRate > 0) "${status.audioSampleRate / 1000}kHz" else "OFF"
         val micState = if (status.micStreaming) "ON (${status.micSampleRate / 1000}kHz)" else "OFF"
+        val panelHz = HighRefreshHelper.getCurrentRefreshHz(this)
+        val fpsLine = if (status.targetFps > 60) {
+            "FPS: ${status.fps}/${status.targetFps} (${panelHz}Hz) · ${status.latencyMs} ms"
+        } else {
+            "FPS: ${status.fps} · Latencia: ${status.latencyMs} ms"
+        }
         tvOsdTelemetry.text = "Transporte: ${status.transport.label}\n" +
             "Códec: ${status.codec.label}\n" +
             "Resolución: $res\n" +
-            "FPS: ${status.fps} · Latencia: ${status.latencyMs} ms\n" +
+            "$fpsLine\n" +
             "Bitrate: ${status.bitrateKbps} kbps\n" +
             "Audio PC: $audioOut · Mic: $micState"
         updateOsdButtons()

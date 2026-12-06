@@ -53,6 +53,7 @@ data class ConnectionStatus(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val fps: Int = 0,
+    val targetFps: Int = 60,
     val bitrateKbps: Int = 0,
     val latencyMs: Int = 0,
     val usbIpAddresses: List<String> = emptyList(),
@@ -78,10 +79,15 @@ data class DisplaySettings(
     val audioOutputEnabled: Boolean = true,
     val winVolumeSyncEnabled: Boolean = true,
     val micCaptureEnabled: Boolean = false,
-    val showFpsCounter: Boolean = false
+    val showFpsCounter: Boolean = false,
+    val targetFps: Int = DEFAULT_FPS,
+    val preferHighRefreshDisplay: Boolean = true
 ) {
     companion object {
         const val DEFAULT_PORT = 27183
+        const val DEFAULT_FPS = 60
+        const val FPS_90 = 90
+        const val FPS_120 = 120
     }
 }
 
@@ -105,7 +111,9 @@ class DisplayPreferences(context: Context) {
             audioOutputEnabled = prefs.getBoolean(KEY_AUDIO_OUTPUT_ENABLED, true),
             winVolumeSyncEnabled = prefs.getBoolean(KEY_WIN_VOLUME_SYNC, true),
             micCaptureEnabled = prefs.getBoolean(KEY_MIC_CAPTURE_ENABLED, false),
-            showFpsCounter = prefs.getBoolean(KEY_SHOW_FPS_COUNTER, false)
+            showFpsCounter = prefs.getBoolean(KEY_SHOW_FPS_COUNTER, false),
+            targetFps = normalizeTargetFps(prefs.getInt(KEY_TARGET_FPS, DisplaySettings.DEFAULT_FPS)),
+            preferHighRefreshDisplay = prefs.getBoolean(KEY_PREFER_HIGH_REFRESH, true)
         )
     }
 
@@ -124,6 +132,8 @@ class DisplayPreferences(context: Context) {
             .putBoolean(KEY_WIN_VOLUME_SYNC, settings.winVolumeSyncEnabled)
             .putBoolean(KEY_MIC_CAPTURE_ENABLED, settings.micCaptureEnabled)
             .putBoolean(KEY_SHOW_FPS_COUNTER, settings.showFpsCounter)
+            .putInt(KEY_TARGET_FPS, normalizeTargetFps(settings.targetFps))
+            .putBoolean(KEY_PREFER_HIGH_REFRESH, settings.preferHighRefreshDisplay)
             .apply()
     }
 
@@ -142,5 +152,13 @@ class DisplayPreferences(context: Context) {
         private const val KEY_WIN_VOLUME_SYNC = "win_volume_sync"
         private const val KEY_MIC_CAPTURE_ENABLED = "mic_capture_enabled"
         private const val KEY_SHOW_FPS_COUNTER = "show_fps_counter"
+        private const val KEY_TARGET_FPS = "target_fps"
+        private const val KEY_PREFER_HIGH_REFRESH = "prefer_high_refresh"
+
+        fun normalizeTargetFps(fps: Int): Int = when {
+            fps >= 110 -> DisplaySettings.FPS_120
+            fps >= 80 -> DisplaySettings.FPS_90
+            else -> DisplaySettings.DEFAULT_FPS
+        }
     }
 }

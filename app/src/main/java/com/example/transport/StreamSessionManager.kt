@@ -140,6 +140,7 @@ class StreamSessionManager private constructor(private val appContext: Context) 
         val audioChanged = newSettings.audioOutputEnabled != settings.audioOutputEnabled ||
             newSettings.micCaptureEnabled != settings.micCaptureEnabled ||
             newSettings.winVolumeSyncEnabled != settings.winVolumeSyncEnabled
+        val fpsChanged = newSettings.targetFps != settings.targetFps
 
         settings = newSettings
         preferences.save(newSettings)
@@ -154,6 +155,10 @@ class StreamSessionManager private constructor(private val appContext: Context) 
         syncMicCaptureState()
         if (audioChanged) {
             sendAudioControl()
+        }
+        if (fpsChanged) {
+            sendVideoControl(newSettings.targetFps)
+            updateStatus { it.copy(targetFps = newSettings.targetFps) }
         }
         if (restartNeeded) {
             startListening()
@@ -283,6 +288,15 @@ class StreamSessionManager private constructor(private val appContext: Context) 
         )
     }
 
+    private fun sendVideoControl(targetFps: Int) {
+        transportController.sendPacket(
+            DisplayProtocol.buildVideoCtrlPacket(
+                targetFps = targetFps,
+                highFpsPreset = targetFps > DisplaySettings.DEFAULT_FPS
+            )
+        )
+    }
+
     private fun syncMicCaptureState() {
         val currentStage = status.stage
         val connected = currentStage == ConnectionStage.HANDSHAKING ||
@@ -347,6 +361,9 @@ class StreamSessionManager private constructor(private val appContext: Context) 
         }
         sendDisplayInfo()
         sendAudioControl()
+        if (settings.targetFps > DisplaySettings.DEFAULT_FPS) {
+            sendVideoControl(settings.targetFps)
+        }
         syncMicCaptureState()
     }
 
@@ -366,7 +383,7 @@ class StreamSessionManager private constructor(private val appContext: Context) 
             DisplayProtocol.TYPE_CONFIG -> {
                 val cfg = DisplayProtocol.parseConfig(packet.payload, packet.length) ?: return
                 val effectiveCodec = resolveCodec(cfg.codec)
-                configureDecoder(effectiveCodec, cfg.width, cfg.height)
+                configureDecoder(effectiveCodec, cfg.width, cfg.height, cfg.targetFps)
                 updateStatus {
                     it.copy(
                         stage = ConnectionStage.STREAMING,
@@ -374,6 +391,7 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                         codec = effectiveCodec,
                         videoWidth = cfg.width,
                         videoHeight = cfg.height,
+                        targetFps = cfg.targetFps,
                         latencyMs = lastLatencyMs,
                         errorMessage = null
                     )
@@ -504,7 +522,7 @@ class StreamSessionManager private constructor(private val appContext: Context) 
         }
     }
 
-    private fun configureDecoder(codec: CodecType, width: Int, height: Int) {
+    private fun configureDecoder(codec: CodecType, width: Int, height: Int, targetFps: Int = settings.targetFps) {
         synchronized(decoderLock) {
             val sizeChanged = (width != streamWidth || height != streamHeight)
             val codecChanged = (codec != activeCodec)
@@ -522,7 +540,8 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                     onFrameRendered = { framesInWindow.incrementAndGet() },
                     onError = { err ->
                         updateStatus { it.copy(errorMessage = err) }
-                    }
+                    },
+                    targetFps = targetFps
                 )
                 CodecType.MJPEG, CodecType.NONE -> MjpegSurfaceDecoder(
                     onFrameRendered = { framesInWindow.incrementAndGet() },

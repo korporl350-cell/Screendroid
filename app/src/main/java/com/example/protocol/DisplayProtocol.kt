@@ -36,6 +36,7 @@ object DisplayProtocol {
     const val TYPE_MIC_CONFIG: Byte = 0x12
     const val TYPE_MIC_PCM: Byte = 0x13
     const val TYPE_AUDIO_CTRL: Byte = 0x14
+    const val TYPE_VIDEO_CTRL: Byte = 0x15
     const val TYPE_DISCONNECT: Byte = 0x7F
 
     const val FLAG_CODEC_CONFIG: Int = 0x01
@@ -342,6 +343,16 @@ object DisplayProtocol {
             if (winVolumeSyncEnabled) 1 else 0
         )
         return buildPacket(TYPE_AUDIO_CTRL, 0, 0, payload)
+    }
+
+    /**
+     * Requests a target video frame rate on the PC host (backwards-compatible: older hosts ignore 0x15).
+     * Payload: [targetFps (uint8, 15..240), flags (uint8, bit 0 = low-latency quality preset)]
+     */
+    fun buildVideoCtrlPacket(targetFps: Int, highFpsPreset: Boolean = targetFps > 60): ByteArray {
+        val clamped = targetFps.coerceIn(15, 240)
+        val flags = if (highFpsPreset) 0x01 else 0x00
+        return buildPacket(TYPE_VIDEO_CTRL, 0, 0, byteArrayOf(clamped.toByte(), flags.toByte()))
     }
 
     @Throws(IOException::class)

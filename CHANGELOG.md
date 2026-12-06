@@ -1,0 +1,54 @@
+# Changelog
+
+Todos los cambios relevantes de **Screendroid** (KorCore Sym) se documentan en este archivo siguiendo [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y [Versionado Semántico](https://semver.org/lang/es/).
+
+## [1.1.2] - 2026-12-06 (Hotfix)
+
+### Corregido
+- **Pantalla negra al activarse H.264 automáticamente con `ffmpeg`**: tras reiniciar Windows con `ffmpeg` en el `PATH`, `--codec auto` cambiaba de MJPEG a H.264 (`libx264` con `-tune zerolatency` y `4` hilos), dividiendo cada cuadro en 4 *slices* (~240 FPS reportados) y haciendo que la cola descartara los primeros *slices* de cada fotograma clave IDR.
+  - Configurado `libx264` en modo **single-slice** (`slices=1:sliced-threads=0:repeat-headers=1`) y lectura de pipe sin acumulación (`read1`).
+  - Añadido ensamblador de *Access Units* Annex-B (`H264AccessUnitAssembler`) que agrupa `SPS+PPS` y reconstruye fotogramas completos descartando NALs SEI/filler.
+  - Alineación automática de resolución H.264 a múltiplos de 16 px (ej. `800x450` ➔ `800x448`) para compatibilidad con `MediaCodec` en Android 4.1–4.4 (API 16–19).
+- **Decodificador H.264 en Android (`H264HardwareDecoder`)**: inyección de `csd-0`/`csd-1` directamente en `MediaFormat`, sincronización segura de `cachedSpsPps`, espera obligatoria de *keyframe* IDR tras iniciar o perder paquetes y verificación de tamaño antes de copiar al buffer.
+- **Bucle de reconfiguración y tiempo de espera inicial**: `adb forward` ampliado de 5 s a 12 s para arranques en frío, pausa breve tras cambiar la resolución del monitor virtual (`\\.\DISPLAY8`) y respaldo automático a MJPEG si falla la captura en H.264.
+- **Consola host PC**: eliminada la etiqueta redundante `| Vol Windows: Sync` en el banner de audio.
+
+### Cambiado
+- **`--codec auto`** prioriza nuevamente **MJPEG Turbo** por defecto para máxima estabilidad y compatibilidad universal (API 16+); H.264 sigue disponible con `--codec h264`.
+
+### Añadido
+- Atajo de teclado **`[C]`** en la consola del PC para alternar en vivo entre **MJPEG Turbo** y **H.264 (`ffmpeg`)** sin reiniciar la sesión.
+
+---
+
+## [1.1.1] - 2026-12-06
+
+### Añadido
+- Pestaña **OSD** casi transparente acoplada al borde medio derecho de la pantalla con auto-repliegue (4 s) para aprovechar el 100% del área útil.
+- Sincronización activable de volumen maestro y silencio nativo de Windows (tecla **`[W]`**, Ajustes y menú OSD).
+- Opción de **Contador de FPS** en vivo en la esquina superior izquierda (Ajustes y OSD).
+- Nuevas capturas de pantalla actualizadas en `docs/`.
+
+### Corregido
+- Error `ValueError: badly formed help string` en Python 3.14 con `--no-win-volume` (`100%%`).
+- Doble ganancia en la conversión WASAPI `Float32` 48 kHz ➔ `PCM16` 44.1 kHz.
+- Parpadeo del cursor en la pantalla principal de Windows (captura GDI con `SRCCOPY` sin `CAPTUREBLT`) y escala exagerada del puntero en la tablet.
+- Limpieza de código muerto y pruebas unitarias.
+
+---
+
+## [1.1.0] - 2026-12
+
+### Añadido
+- Banner ASCII **KorCore Sym**, versión y licencia **GNU GPLv3** visibles en host PC y pantalla de ajustes.
+
+### Corregido
+- Auditoría completa y estabilidad de reconexión TCP, audio y `SurfaceSyncGroup`.
+- Eliminado aviso `DeprecationWarning` de `mss` y fugas de recursos.
+
+---
+
+## [1.0.0] - 2026-12
+
+### Añadido
+- Lanzamiento inicial de **Screendroid** por **KorCore Sym**: transmisión USB multi-hilo (`MJPEG` / `H.264`), audio bidireccional WASAPI + micrófono, puntero real en monitor secundario, control táctil y giro 180° para Android 4.1+ (API 16+).

@@ -65,6 +65,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
     private lateinit var rbOrientAuto: RadioButton
     private lateinit var cbUdpEnabled: CheckBox
     private lateinit var cbAutoOpenMonitor: CheckBox
+    private lateinit var tvHighFpsSummary: TextView
 
     private var updatingUi = false
     private var launchedDisplayForSession = false
@@ -180,6 +181,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         rbOrientAuto = findViewById(R.id.rb_orient_auto)
         cbUdpEnabled = findViewById(R.id.cb_udp_enabled)
         cbAutoOpenMonitor = findViewById(R.id.cb_auto_open_monitor)
+        tvHighFpsSummary = findViewById(R.id.tv_high_fps_summary)
 
         tvApiBadge.text = "v${BuildConfig.VERSION_NAME} · Android ${Build.VERSION.RELEASE} · API ${Build.VERSION.SDK_INT}"
     }
@@ -214,12 +216,24 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         }
         cbUdpEnabled.isChecked = s.udpEnabled
         cbAutoOpenMonitor.isChecked = s.autoOpenMonitor
+        val caps = HighRefreshHelper.inspect(this)
+        val maxHz = kotlin.math.round(caps.maxRefreshHz).toInt()
+        val verdictShort = when (caps.feasibility) {
+            HighRefreshHelper.FeasibilityLevel.NATIVE_120 -> "Panel apto (nativo)"
+            HighRefreshHelper.FeasibilityLevel.NATIVE_90 -> "Hasta ${maxHz} Hz nativos"
+            HighRefreshHelper.FeasibilityLevel.LIMITED_60 -> "Panel físico ${maxHz} Hz (experimental)"
+        }
+        tvHighFpsSummary.text = "Objetivo: ${s.targetFps} FPS · Máx. pantalla: ${maxHz} Hz · $verdictShort\nDiagnóstico real del panel, prueba VSync y comandos PC."
         updatingUi = false
     }
 
     private fun wireInteractions() {
         findViewById<Button>(R.id.btn_pc_guide).setOnClickListener {
             startActivity(Intent(this, PcGuideActivity::class.java))
+        }
+
+        findViewById<Button>(R.id.btn_open_high_fps).setOnClickListener {
+            startActivity(Intent(this, HighFpsActivity::class.java))
         }
 
         findViewById<Button>(R.id.btn_open_monitor).setOnClickListener {

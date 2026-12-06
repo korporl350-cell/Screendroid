@@ -223,4 +223,45 @@ class DisplayProtocolTest {
         assertEquals(true, pkt2.payload === recycledRef)
         assertEquals(9.toByte(), pkt2.payload[0])
     }
+
+    @Test
+    fun `extractSpsPps splits paired Annex-B codec config for MediaFormat`() {
+        val sps = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0.toByte(), 0x1E)
+        val pps = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte())
+        val combined = sps + pps
+        val (parsedSps, parsedPps) = com.example.decoder.H264HardwareDecoder.extractSpsPps(combined, combined.size)
+        assertArrayEquals(sps, parsedSps)
+        assertArrayEquals(pps, parsedPps)
+    }
+
+    @Test
+    fun `buildVideoCtrlPacket encodes clamped targetFps and preset flag`() {
+        val pkt120 = DisplayProtocol.buildVideoCtrlPacket(120)
+        val parsed = DisplayProtocol.parseDatagram(pkt120, pkt120.size)!!
+        assertEquals(DisplayProtocol.TYPE_VIDEO_CTRL, parsed.type)
+        assertEquals(2, parsed.length)
+        assertEquals(120, parsed.payload[0].toInt() and 0xFF)
+        assertEquals(1, parsed.payload[1].toInt() and 0xFF)
+
+        val pktLow = DisplayProtocol.buildVideoCtrlPacket(5, highFpsPreset = false)
+        val parsedLow = DisplayProtocol.parseDatagram(pktLow, pktLow.size)!!
+        assertEquals(15, parsedLow.payload[0].toInt() and 0xFF)
+        assertEquals(0, parsedLow.payload[1].toInt() and 0xFF)
+    }
+
+    @Test
+    fun `highRefreshHelper classifies panels and picks best refresh rate`() {
+        assertEquals(HighRefreshHelper.FeasibilityLevel.NATIVE_120, HighRefreshHelper.classifyFeasibility(120f))
+        assertEquals(HighRefreshHelper.FeasibilityLevel.NATIVE_90, HighRefreshHelper.classifyFeasibility(90f))
+        assertEquals(HighRefreshHelper.FeasibilityLevel.LIMITED_60, HighRefreshHelper.classifyFeasibility(60f))
+
+        assertEquals(120f, HighRefreshHelper.pickBestRefreshRate(listOf(60f, 90f, 120f), 120), 0.1f)
+        assertEquals(90f, HighRefreshHelper.pickBestRefreshRate(listOf(60f, 90f), 120), 0.1f)
+        assertEquals(60f, HighRefreshHelper.pickBestRefreshRate(listOf(60f), 120), 0.1f)
+
+        val mjpeg120 = HighRefreshHelper.estimateBandwidthMbps(800, 448, 120, CodecType.MJPEG, 38)
+        val h264120 = HighRefreshHelper.estimateBandwidthMbps(800, 448, 120, CodecType.H264)
+        assertEquals(true, mjpeg120 in 15f..30f)
+        assertEquals(true, h264120 in 2f..8f)
+    }
 }

@@ -17,7 +17,8 @@ import java.nio.ByteBuffer
  */
 class H264HardwareDecoder(
     private val onFrameRendered: () -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val targetFps: Int = 60
 ) : VideoDecoder {
 
     private val lock = Any()
@@ -30,6 +31,7 @@ class H264HardwareDecoder(
     private var cachedKeyframeFlags: Int = 0
     private var cachedKeyframePtsUs: Long = 0L
     private var spsPpsSentToCodec = false
+    private var waitingForKeyframe = true
     private var released = false
 
     @Suppress("DEPRECATION")
@@ -54,6 +56,7 @@ class H264HardwareDecoder(
             configuredSurface = surface
             released = false
             spsPpsSentToCodec = false
+            waitingForKeyframe = true
             initCodecLocked(surface, videoWidth, videoHeight)
         }
     }
@@ -67,17 +70,18 @@ class H264HardwareDecoder(
 
         val isCodecConfig = (flags and DisplayProtocol.FLAG_CODEC_CONFIG) != 0 ||
             containsSpsOrPps(data, length)
-
-        if (isCodecConfig) {
-            // Cache SPS/PPS so if Surface attaches right after CONFIG, we feed it immediately.
-            cachedSpsPps = data.copyOf(length)
-        }
+        val isKeyframe = !isCodecConfig &&
+            ((flags and DisplayProtocol.FLAG_KEYFRAME) != 0 || containsIdrSlice(data, length))
 
         synchronized(lock) {
+            if (isCodecConfig) {
+                // Cache SPS/PPS so if Surface attaches right after CONFIG, we feed it immediately.
+                cachedSpsPps = data.copyOf(length)
+            }
             if (released) return
             val codec = mediaCodec
             if (codec == null) {
-                if (!isCodecConfig && (flags and DisplayProtocol.FLAG_KEYFRAME) != 0) {
+                if (isKeyframe) {
                     cachedKeyframe = data.copyOf(length)
                     cachedKeyframeFlags = flags
                     cachedKeyframePtsUs = presentationTimeUs
@@ -85,25 +89,39 @@ class H264HardwareDecoder(
                 return
             }
 
+            if (!isCodecConfig && waitingForKeyframe && !isKeyframe) {
+                // Skip orphaned delta P-frames until a clean IDR arrives to prevent black/corrupt output.
+                return
+            }
+
             if (!spsPpsSentToCodec && !isCodecConfig) {
                 val csd = cachedSpsPps
                 if (csd != null) {
-                    queueBufferLocked(codec, csd, csd.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
-                    spsPpsSentToCodec = true
+                    if (queueBufferLocked(codec, csd, csd.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, CONFIG_TIMEOUT_US)) {
+                        spsPpsSentToCodec = true
+                    }
                 }
             }
 
-            val codecFlags = if (isCodecConfig) {
-                spsPpsSentToCodec = true
-                MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-            } else if ((flags and DisplayProtocol.FLAG_KEYFRAME) != 0) {
-                1 // BUFFER_FLAG_KEY_FRAME (value 1 since API 16 SYNC_FRAME)
-            } else {
-                0
+            val codecFlags = when {
+                isCodecConfig -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                isKeyframe -> 1 // BUFFER_FLAG_KEY_FRAME (value 1 since API 16 SYNC_FRAME)
+                else -> 0
             }
+            val timeoutUs = if (isCodecConfig || isKeyframe) CONFIG_TIMEOUT_US else INPUT_TIMEOUT_US
 
             try {
-                queueBufferLocked(codec, data, length, presentationTimeUs, codecFlags)
+                val queued = queueBufferLocked(codec, data, length, presentationTimeUs, codecFlags, timeoutUs)
+                if (queued) {
+                    if (isCodecConfig) {
+                        spsPpsSentToCodec = true
+                    } else if (isKeyframe) {
+                        waitingForKeyframe = false
+                    }
+                } else if (!isCodecConfig) {
+                    // Dropping any non-config VCL frame breaks delta reference chain; resync on next IDR.
+                    waitingForKeyframe = true
+                }
                 drainOutputLocked(codec)
             } catch (e: Exception) {
                 Log.e(TAG, "MediaCodec decode error", e)
@@ -127,12 +145,39 @@ class H264HardwareDecoder(
     private fun initCodecLocked(surface: Surface, width: Int, height: Int) {
         try {
             val format = MediaFormat.createVideoFormat(MIME_AVC, width, height)
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, width * height)
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 256 * 1024))
+            val csd = cachedSpsPps
+            if (csd != null) {
+                val (sps, pps) = extractSpsPps(csd, csd.size)
+                if (sps != null) format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                if (pps != null) format.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            }
+            if (targetFps > 60) {
+                format.setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+                if (Build.VERSION.SDK_INT >= 23) {
+                    format.setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
+                }
+            }
             if (Build.VERSION.SDK_INT >= 30) {
                 format.setInteger("low-latency", 1)
             }
             val codec = MediaCodec.createDecoderByType(MIME_AVC)
-            codec.configure(format, surface, null, 0)
+            try {
+                codec.configure(format, surface, null, 0)
+            } catch (cfgErr: Exception) {
+                if (targetFps > 60) {
+                    val fallbackFormat = MediaFormat.createVideoFormat(MIME_AVC, width, height)
+                    fallbackFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 256 * 1024))
+                    if (csd != null) {
+                        val (sps, pps) = extractSpsPps(csd, csd.size)
+                        if (sps != null) fallbackFormat.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                        if (pps != null) fallbackFormat.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+                    }
+                    codec.configure(fallbackFormat, surface, null, 0)
+                } else {
+                    throw cfgErr
+                }
+            }
             codec.start()
 
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
@@ -141,15 +186,17 @@ class H264HardwareDecoder(
             }
             mediaCodec = codec
 
-            val csd = cachedSpsPps
             if (csd != null) {
-                queueBufferLocked(codec, csd, csd.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
-                spsPpsSentToCodec = true
+                if (queueBufferLocked(codec, csd, csd.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, CONFIG_TIMEOUT_US)) {
+                    spsPpsSentToCodec = true
+                }
             }
             val kf = cachedKeyframe
             cachedKeyframe = null
             if (kf != null) {
-                queueBufferLocked(codec, kf, kf.size, cachedKeyframePtsUs, 1)
+                if (queueBufferLocked(codec, kf, kf.size, cachedKeyframePtsUs, 1, CONFIG_TIMEOUT_US)) {
+                    waitingForKeyframe = false
+                }
                 drainOutputLocked(codec)
             }
         } catch (e: Exception) {
@@ -165,14 +212,15 @@ class H264HardwareDecoder(
         data: ByteArray,
         length: Int,
         ptsUs: Long,
-        codecFlags: Int
-    ) {
-        var inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
+        codecFlags: Int,
+        timeoutUs: Long = INPUT_TIMEOUT_US
+    ): Boolean {
+        var inputIndex = codec.dequeueInputBuffer(timeoutUs)
         if (inputIndex < 0) {
             // Drain output to free input buffers immediately when decoder is busy, then retry once
             drainOutputLocked(codec)
-            inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
-            if (inputIndex < 0) return
+            inputIndex = codec.dequeueInputBuffer(timeoutUs)
+            if (inputIndex < 0) return false
         }
 
         val inputBuffer: ByteBuffer? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -183,11 +231,16 @@ class H264HardwareDecoder(
 
         if (inputBuffer != null) {
             inputBuffer.clear()
-            val copyLen = minOf(length, inputBuffer.remaining())
-            inputBuffer.put(data, 0, copyLen)
-            codec.queueInputBuffer(inputIndex, 0, copyLen, ptsUs, codecFlags)
+            if (length > inputBuffer.remaining()) {
+                codec.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
+                return false
+            }
+            inputBuffer.put(data, 0, length)
+            codec.queueInputBuffer(inputIndex, 0, length, ptsUs, codecFlags)
+            return true
         } else {
             codec.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
+            return false
         }
     }
 
@@ -254,9 +307,63 @@ class H264HardwareDecoder(
         return false
     }
 
+    private fun containsIdrSlice(data: ByteArray, length: Int): Boolean {
+        var i = 0
+        while (i + 3 < length) {
+            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+                val nalOffset = when {
+                    data[i + 2].toInt() == 1 -> i + 3
+                    i + 4 < length && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1 -> i + 4
+                    else -> -1
+                }
+                if (nalOffset in 0 until length) {
+                    if ((data[nalOffset].toInt() and 0x1F) == 5) return true
+                    i = nalOffset
+                }
+            }
+            i++
+        }
+        return false
+    }
+
     companion object {
         private const val TAG = "H264HardwareDecoder"
         private const val MIME_AVC = "video/avc"
         private const val INPUT_TIMEOUT_US = 2_000L
+        private const val CONFIG_TIMEOUT_US = 10_000L
+
+        /** Splits combined Annex-B SPS/PPS buffer into individual (csd-0, csd-1) arrays. */
+        internal fun extractSpsPps(data: ByteArray, length: Int): Pair<ByteArray?, ByteArray?> {
+            val starts = ArrayList<Pair<Int, Int>>(4) // (startCodeIndex, nalHeaderIndex)
+            var i = 0
+            while (i + 3 < length) {
+                if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+                    if (data[i + 2].toInt() == 1) {
+                        starts.add(i to (i + 3))
+                        i += 3
+                        continue
+                    } else if (i + 4 < length && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) {
+                        starts.add(i to (i + 4))
+                        i += 4
+                        continue
+                    }
+                }
+                i++
+            }
+            var sps: ByteArray? = null
+            var pps: ByteArray? = null
+            for (idx in 0 until starts.size) {
+                val (scStart, nalPos) = starts[idx]
+                if (nalPos >= length) continue
+                val end = if (idx + 1 < starts.size) starts[idx + 1].first else length
+                val nalType = data[nalPos].toInt() and 0x1F
+                if (nalType == 7 && sps == null) {
+                    sps = data.copyOfRange(scStart, end)
+                } else if (nalType == 8 && pps == null) {
+                    pps = data.copyOfRange(scStart, end)
+                }
+            }
+            return sps to pps
+        }
     }
 }
