@@ -71,9 +71,9 @@ En lugar de depender del Wi-Fi (que añade latencia y cortes), transmite directa
 
 | Versión | Estado | Fecha | Compatibilidad | Novedades Principales | Descarga |
 | :---: | :---: | :---: | :---: | :--- | :---: |
-| **v1.1.2** | ![Estable](https://img.shields.io/badge/Estado-Estable-2EA44F?style=flat-square) | Dic 2026 | ![API 16+](https://img.shields.io/badge/Android-4.1%2B%20(API%2016)-3DDC84?style=flat-square&logo=android&logoColor=white) | • **Hotfix pantalla negra H.264 (`ffmpeg`)**: ensamblado de *Access Units* completos en 1 *slice*, cabeceras `SPS/PPS` repetidas (`csd-0`/`csd-1`), espera de *keyframe* IDR y alineación de resolución a múltiplos de 16 px<br/>• `--codec auto` prioriza **MJPEG Turbo** y añade tecla **`[C]`** para alternar `MJPEG ⇄ H.264` en vivo<br/>• Mayor tiempo de espera inicial de `adb forward` (12s), salida limpia ante fallos de captura (respaldo automático a MJPEG) y etiqueta `Vol.Win` duplicada eliminada *(ver [`CHANGELOG.md`](CHANGELOG.md))* | [![Descargar APK](https://img.shields.io/badge/Descargar-APK_v1.1.2-00E5FF?style=for-the-badge&logo=android&logoColor=black)](releases/Screendroid-v1.1.2.apk?raw=1) |
-| **v1.1.1** | ![Anterior](https://img.shields.io/badge/Estado-Anterior-6E7681?style=flat-square) | Dic 2026 | ![API 16+](https://img.shields.io/badge/Android-4.1%2B%20(API%2016)-3DDC84?style=flat-square&logo=android&logoColor=white) | • Pestaña OSD casi transparente acoplada al borde medio derecho con auto-repliegue (4s) y opción de **Contador FPS** en vivo en pantalla<br/>• Sincronización de volumen/mute nativo de Windows activable en vivo (`[W]`, Ajustes y OSD)<br/>• Captura GDI `SRCCOPY` sin parpadeo del puntero en Windows, tamaño de cursor corregido en tablet, bug de doble ganancia WASAPI corregido y limpieza de código | [![Descargar APK](https://img.shields.io/badge/Descargar-APK_v1.1.1-6E7681?style=for-the-badge&logo=android&logoColor=white)](releases/Screendroid-v1.1.1.apk?raw=1) |
-| **v1.1** | ![Anterior](https://img.shields.io/badge/Estado-Anterior-6E7681?style=flat-square) | Dic 2026 | ![API 16+](https://img.shields.io/badge/Android-4.1%2B%20(API%2016)-3DDC84?style=flat-square&logo=android&logoColor=white) | • Auditoría completa y corrección de reconexión TCP/audio/SurfaceSyncGroup<br/>• Banner ASCII **KorCore Sym**, versión y licencia GNU GPLv3 visibles en host y ajustes<br/>• Eliminado aviso `DeprecationWarning` de `mss` y fugas de recursos | [![Descargar APK](https://img.shields.io/badge/Descargar-APK_v1.1-6E7681?style=for-the-badge&logo=android&logoColor=white)](releases/Screendroid-v1.1.apk?raw=1) |
+| **v1.1.2** | ![Estable](https://img.shields.io/badge/Estado-Estable-2EA44F?style=flat-square) | Dic 2026 | ![API 16+](https://img.shields.io/badge/Android-4.1%2B%20(API%2016)-3DDC84?style=flat-square&logo=android&logoColor=white) | • **Hotfix pantalla negra H.264 (`ffmpeg`)**: *Access Units* en 1 *slice*, `SPS/PPS` (`csd-0`/`csd-1`), espera de *keyframe* IDR y alineación a 16 px<br/>• Nuevo apartado experimental **120 FPS** (diagnóstico real del panel, prueba VSync, selector `60/90/120` y tecla **`[F]`**)<br/>• `--codec auto` prioriza **MJPEG Turbo** (tecla **`[C]`** en vivo), `adb forward` a 12s y soporte para `ScreendroidHost.exe` con `adb.exe` integrado *(ver [`CHANGELOG.md`](CHANGELOG.md))* | [![APK v1.1.2](https://img.shields.io/badge/Descargar-APK_v1.1.2-00E5FF?style=for-the-badge&logo=android&logoColor=black)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/releases/Screendroid-v1.1.2.apk) |
+| **v1.1.1** | ![Anterior](https://img.shields.io/badge/Estado-Anterior-6E7681?style=flat-square) | Dic 2026 | ![API 16+](https://img.shields.io/badge/Android-4.1%2B%20(API%2016)-3DDC84?style=flat-square&logo=android&logoColor=white) | • Pestaña OSD casi transparente acoplada al borde medio derecho con auto-repliegue (4s) y opción de **Contador FPS** en vivo en pantalla<br/>• Sincronización de volumen/mute nativo de Windows activable en vivo (`[W]`, Ajustes y OSD)<br/>• Captura GDI `SRCCOPY` sin parpadeo del puntero en Windows, tamaño de cursor corregido en tablet, bug de doble ganancia WASAPI corregido y limpieza de código | [![APK v1.1.1](https://img.shields.io/badge/Descargar-APK_v1.1.1-6E7681?style=for-the-badge&logo=android&logoColor=white)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/releases/Screendroid-v1.1.1.apk) |
+| **v1.1** | ![Anterior](https://img.shields.io/badge/Estado-Anterior-6E7681?style=flat-square) | Dic 2026 | ![API 16+](https://img.shields.io/badge/Android-4.1%2B%20(API%2016)-3DDC84?style=flat-square&logo=android&logoColor=white) | • Auditoría completa y corrección de reconexión TCP/audio/SurfaceSyncGroup<br/>• Banner ASCII **KorCore Sym**, versión y licencia GNU GPLv3 visibles en host y ajustes<br/>• Eliminado aviso `DeprecationWarning` de `mss` y fugas de recursos | [![APK v1.1](https://img.shields.io/badge/Descargar-APK_v1.1-6E7681?style=for-the-badge&logo=android&logoColor=white)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/releases/Screendroid-v1.1.apk) |
 | **v1.0** | ![Anterior](https://img.shields.io/badge/Estado-Anterior-6E7681?style=flat-square) | Dic 2026 | ![API 16+](https://img.shields.io/badge/Android-4.1%2B%20(API%2016)-3DDC84?style=flat-square&logo=android&logoColor=white) | Lanzamiento inicial **Screendroid** por **KorCore Sym**: Video Turbo Multi-Hilo (`MJPEG` / `H.264`), audio bidireccional WASAPI + micrófono, cursor en pantalla secundaria, control táctil y giro 180°. | [Ver `releases/`](releases) |
 
 ### Matriz de Modos de Conexión
@@ -95,18 +95,40 @@ En lugar de depender del Wi-Fi (que añade latencia y cortes), transmite directa
 
 ## Descargas
 
-Todos los archivos están incluidos dentro del repositorio para descarga directa en un clic (sin enlaces caídos):
+Elige tu sistema operativo. Necesitas instalar el **APK** en tu tablet Android y ejecutar el **Host** en tu computador:
 
-| Recurso | Descripción | Descarga Directa | Explorar |
+### Windows (10 / 11 — x64)
+
+| Archivo | Descripción | Descarga | Ver |
 | :--- | :--- | :---: | :---: |
-| **App Android (`Screendroid-v1.1.2.apk`)** | Instalador universal compatible desde Android 4.1 hasta Android 16 | [![Descargar APK](https://img.shields.io/badge/Descargar-APK_v1.1.2-00E5FF?style=for-the-badge&logo=android&logoColor=black)](releases/Screendroid-v1.1.2.apk?raw=1) | [Ver archivo](releases/Screendroid-v1.1.2.apk) |
-| **Ejecutable Windows (`ScreendroidHost.exe`)** | Todo en uno para Windows x64 (**incluye `adb.exe`**, sin instalar Python) | [![Descargar .EXE](https://img.shields.io/badge/Windows-EXE_en_Releases-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/korporl350-cell/Screendroid/releases/latest) | [Workflow](.github/workflows/build-windows-exe.yml) |
-| **Script Host PC (`usb_display_host.py`)** | Servidor transmisor de video, cursor, audio y tacto en Python | [![Descargar .PY](https://img.shields.io/badge/Descargar-Script_.PY-3776AB?style=for-the-badge&logo=python&logoColor=white)](app/src/main/assets/pc_host/usb_display_host.py?raw=1) | [Ver código](app/src/main/assets/pc_host/usb_display_host.py) |
-| **Historial de Cambios (`CHANGELOG.md`)** | Registro detallado de mejoras y correcciones por versión | [![Changelog](https://img.shields.io/badge/Ver-CHANGELOG-2EA44F?style=for-the-badge&logo=markdown&logoColor=white)](CHANGELOG.md) | [Ver archivo](CHANGELOG.md) |
-| **Código Fuente (`app/`)** | Proyecto completo en Kotlin + Gradle listo para Android Studio | [![Código Fuente](https://img.shields.io/badge/Explorar-Código_Fuente-24292E?style=for-the-badge&logo=github&logoColor=white)](app) | [Repositorio](https://github.com/korporl350-cell/Screendroid) |
-| **Sección de Releases** | Página oficial de versiones publicadas en GitHub | [![Releases](https://img.shields.io/badge/GitHub-Releases-6E5494?style=for-the-badge&logo=github&logoColor=white)](https://github.com/korporl350-cell/Screendroid/releases) | [Carpeta `releases/`](releases) |
+| **App Android** (`Screendroid-v1.1.2.apk`) | Instalador para tablet/teléfono (Android 4.1–16) | [![Descargar APK](https://img.shields.io/badge/APK-v1.1.2-00E5FF?style=for-the-badge&logo=android&logoColor=black)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/releases/Screendroid-v1.1.2.apk) | [Archivo](releases/Screendroid-v1.1.2.apk) |
+| **Host PC** (`ScreendroidHost.exe`) | Todo en uno (**incluye `adb.exe`**, sin instalar Python) | [![Descargar EXE](https://img.shields.io/badge/EXE-Windows_x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/korporl350-cell/Screendroid/releases/latest/download/ScreendroidHost.exe) | [Releases](https://github.com/korporl350-cell/Screendroid/releases) |
+| **Script Python** (`usb_display_host.py`) | Alternativa editable *(opcional, requiere Python 3.8+)* | [![Descargar PY](https://img.shields.io/badge/Script-.PY-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/app/src/main/assets/pc_host/usb_display_host.py) | [Código](app/src/main/assets/pc_host/usb_display_host.py) |
 
-> **Tip**: También puedes exportar el script directamente desde la app entrando a **Screendroid ➔ Guía y Script PC ➔ Exportar / Compartir `.py`**.
+### Linux (X11 / Wayland)
+
+| Archivo | Descripción | Descarga | Ver |
+| :--- | :--- | :---: | :---: |
+| **App Android** (`Screendroid-v1.1.2.apk`) | Instalador para tablet/teléfono (Android 4.1–16) | [![Descargar APK](https://img.shields.io/badge/APK-v1.1.2-00E5FF?style=for-the-badge&logo=android&logoColor=black)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/releases/Screendroid-v1.1.2.apk) | [Archivo](releases/Screendroid-v1.1.2.apk) |
+| **Script Host** (`usb_display_host.py`) | Requiere `python3` y `adb` (`android-tools-adb`) | [![Descargar PY](https://img.shields.io/badge/Script-.PY-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/app/src/main/assets/pc_host/usb_display_host.py) | [Código](app/src/main/assets/pc_host/usb_display_host.py) |
+
+### macOS (Intel / Apple Silicon)
+
+| Archivo | Descripción | Descarga | Ver |
+| :--- | :--- | :---: | :---: |
+| **App Android** (`Screendroid-v1.1.2.apk`) | Instalador para tablet/teléfono (Android 4.1–16) | [![Descargar APK](https://img.shields.io/badge/APK-v1.1.2-00E5FF?style=for-the-badge&logo=android&logoColor=black)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/releases/Screendroid-v1.1.2.apk) | [Archivo](releases/Screendroid-v1.1.2.apk) |
+| **Script Host** (`usb_display_host.py`) | Requiere `python3` y `brew install android-platform-tools` | [![Descargar PY](https://img.shields.io/badge/Script-.PY-555555?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/korporl350-cell/Screendroid/raw/HEAD/app/src/main/assets/pc_host/usb_display_host.py) | [Código](app/src/main/assets/pc_host/usb_display_host.py) |
+
+<p align="center">
+  <a href="CHANGELOG.md"><b>Historial de cambios</b></a> &nbsp;&bull;&nbsp;
+  <a href="app"><b>Código fuente</b></a> &nbsp;&bull;&nbsp;
+  <a href="https://github.com/korporl350-cell/Screendroid/releases"><b>GitHub Releases</b></a> &nbsp;&bull;&nbsp;
+  <a href="https://github.com/korporl350-cell/Screendroid/actions"><b>Actions (.exe)</b></a>
+</p>
+
+> **Notas de descarga:**
+> - **Script `.py`**: si tu navegador abre el texto en lugar de descargarlo, pulsa `Ctrl + S` (o `Cmd + S` en macOS) para guardarlo como `usb_display_host.py`, o expórtalo directo desde la app (**Guía y Script PC ➔ Exportar / Compartir `.py`**).
+> - **Ejecutable `.exe`**: se compila automáticamente en **[GitHub Actions](https://github.com/korporl350-cell/Screendroid/actions)** y se adjunta al último **[Release](https://github.com/korporl350-cell/Screendroid/releases)**. Si Windows SmartScreen muestra un aviso la primera vez, pulsa *Más información ➔ Ejecutar de todas formas*.
 
 ---
 
@@ -142,7 +164,7 @@ Sigue esta guía en orden para dejar **Screendroid** funcionando en menos de 5 m
 
 ### Paso 2: Instala y Configura Screendroid en tu Tablet
 
-1. Descarga **[Screendroid-v1.1.2.apk](releases/Screendroid-v1.1.2.apk?raw=1)** e instálalo en tu tablet (habilita *"Orígenes desconocidos"* si es la primera vez).
+1. Descarga **[Screendroid-v1.1.2.apk](https://github.com/korporl350-cell/Screendroid/raw/HEAD/releases/Screendroid-v1.1.2.apk)** e instálalo en tu tablet (habilita *"Orígenes desconocidos"* si es la primera vez).
 2. En tu tablet, ve a **Ajustes ➔ Acerca de la tablet** y pulsa 7 veces sobre **Número de compilación** para activar las **Opciones de desarrollador**.
 3. Entra a **Opciones de desarrollador** y activa **Depuración USB**.
 4. Abre **Screendroid** y verifica tus ajustes iniciales:
@@ -155,7 +177,7 @@ Sigue esta guía en orden para dejar **Screendroid** funcionando en menos de 5 m
 ### Paso 3: Conecta el Cable USB e Inicia la Transmisión
 
 1. Conecta la tablet al PC con un cable USB de datos.
-2. Descarga **[`usb_display_host.py`](app/src/main/assets/pc_host/usb_display_host.py?raw=1)** y ejecuta en tu terminal:
+2. Descarga **[`usb_display_host.py`](https://github.com/korporl350-cell/Screendroid/raw/HEAD/app/src/main/assets/pc_host/usb_display_host.py)** *(o ejecuta `ScreendroidHost.exe` en Windows)* y corre en tu terminal:
    ```bash
    python usb_display_host.py --mode adb
    ```

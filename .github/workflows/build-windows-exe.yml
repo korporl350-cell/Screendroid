@@ -2,17 +2,24 @@ name: Build Windows Host (.exe)
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Tag de Release existente o nuevo donde adjuntar el .exe (opcional, ej: v1.1.2)'
+        description: 'Tag de Release existente o nuevo donde adjuntar el .exe (opcional, por defecto versionName)'
         required: false
         default: ''
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-windows-exe-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-windows-exe:
@@ -128,17 +135,38 @@ jobs:
             dist/ScreendroidHost.exe.sha256
           retention-days: 90
 
-      - name: Attach ScreendroidHost.exe to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+      - name: Attach ScreendroidHost.exe, script .py and APK to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = if ($env:INPUT_RELEASE_TAG -ne "") { $env:INPUT_RELEASE_TAG.Trim() } else { $env:REF_NAME }
-          Write-Host "Publicando ScreendroidHost.exe en el release: $tag"
+          if ($env:INPUT_RELEASE_TAG -ne "") {
+            $tag = $env:INPUT_RELEASE_TAG.Trim()
+          } elseif ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $tag = $env:REF_NAME
+          } else {
+            $gradleText = Get-Content "app/build.gradle.kts" -Raw
+            if ($gradleText -match 'versionName\s*=\s*"([^"]+)"') {
+              $tag = "v$($Matches[1])"
+            } else {
+              throw "No se pudo leer versionName desde app/build.gradle.kts"
+            }
+          }
+
+          Write-Host "Publicando archivos en el release: $tag"
+          $assets = @(
+            "dist/ScreendroidHost.exe",
+            "dist/ScreendroidHost.exe.sha256",
+            "app/src/main/assets/pc_host/usb_display_host.py"
+          )
+          $apkPath = "releases/Screendroid-$tag.apk"
+          if (Test-Path $apkPath) {
+            $assets += $apkPath
+          }
 
           $ErrorActionPreference = 'Continue'
           gh release view $tag *> $null
@@ -146,13 +174,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           if ($exists) {
-            gh release upload $tag "dist/ScreendroidHost.exe" "dist/ScreendroidHost.exe.sha256" --clobber
+            gh release upload $tag @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload fallo" }
           } else {
-            gh release create $tag `
-              "dist/ScreendroidHost.exe" `
-              "dist/ScreendroidHost.exe.sha256" `
+            gh release create $tag @assets `
               --title "Screendroid $tag" `
-              --notes "Incluye **ScreendroidHost.exe** para Windows x64 (con Python, librerías y ``adb.exe`` integrados). En el primer inicio, si Windows SmartScreen avisa, pulsa *Más información -> Ejecutar de todas formas*."
+              --latest `
+              --notes "Incluye **ScreendroidHost.exe** para Windows x64 (con Python, librerías y ``adb.exe`` integrados), **usb_display_host.py** y el **APK Android**. En Windows, si SmartScreen avisa la primera vez, pulsa *Más información -> Ejecutar de todas formas*."
             if ($LASTEXITCODE -ne 0) { throw "gh release create fallo" }
           }
