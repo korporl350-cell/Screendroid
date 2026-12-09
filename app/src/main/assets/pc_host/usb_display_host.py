@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Screendroid Host v1.1.2 (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
+Screendroid Host v1.1.3 (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
 Autor    : KorCore Sym
 Licencia : GNU General Public License v3.0 (GPLv3)
 Repo     : https://github.com/korporl350-cell/Screendroid
@@ -2394,7 +2394,7 @@ def print_startup_banner():
  |_|\_\___/|_|   \____\___/|_|  \___| |____/ \__, |_| |_| |_|
                                              |___/
 ======================================================================
-  SCREENDROID HOST v1.1.2  |  Autor: KorCore Sym
+  SCREENDROID HOST v1.1.3  |  Autor: KorCore Sym
   Licencia : GNU General Public License v3.0 (GPLv3)
   Repo     : https://github.com/korporl350-cell/Screendroid
 ======================================================================
@@ -3647,7 +3647,7 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
 
     state.emit_telemetry("capabilities", h264_available=h264_available, mode=args.mode, port=args.port, host=args.host)
     state.emit_telemetry("status", state="waiting", message=f"Esperando tablet ({args.mode.upper()})...")
-    print(f"-> Screendroid Host v1.1.2 listo. Esperando tablet ({args.mode.upper()})...")
+    print(f"-> Screendroid Host v1.1.3 listo. Esperando tablet ({args.mode.upper()})...")
 
     last_wait_msg = None
     with WindowsHighResTimer(1):

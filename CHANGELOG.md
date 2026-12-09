@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes de **Screendroid** (KorCore Sym) se documentan en este archivo siguiendo [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.1.3] - 2026-12-09
+
+### Añadido
+- **Medidor de latencia en tiempo real (ms)**: nueva 4.ª tarjeta KPI junto a *FPS*, *Resolución* y *Mbps* en `ScreendroidHost.exe`, calculada con precisión sub-milisegundo vía `TYPE_PING` / `TYPE_PONG` y clasificada por estado (*Óptima*, *Fluida*, *Media*, *Alta*).
+- **Reinicio rápido del búfer de video (`[B]`)**: nuevo botón junto a *Conectar / Detener* (y tecla **`[B]`**) que limpia al instante los búferes pendientes en PC y envía `FLAG_FLUSH_DECODER` a la tablet para reiniciar `H264HardwareDecoder` (`MediaCodec.flush()` + nuevo *keyframe*) o `MjpegSurfaceDecoder` sin cortar la sesión.
+- **Motor ADB aislado por dispositivo seleccionado (`-s serial`)**: selector **Dispositivo Android** siempre visible en Windows y soporte `--serial` en CLI para operar exclusivamente sobre el equipo elegido sin activar ni chocar con la depuración USB de otros Android conectados.
+- **Cierre limpio sin procesos residuales**: al detener se elimina únicamente el `adb forward --remove` del serial activo y al cerrar la app Windows se ejecuta **`adb kill-server`** automáticamente.
+- **Modo de escala Estirar, 120 FPS experimental e interfaz Windows renovada**: modo **Estirar** sin recortes ni distorsión táctil en **Llenar**, diagnóstico VSync + selector `60/90/120 FPS` (`[F]`), y ventana Windows autoajustable/redimensionable (**Beta · estable**) con atajos `1–9, A, B, W, C, F, R`.
+
+---
+
 ## [1.1.2] - 2026-12-06 (Hotfix)
 
 ### Corregido

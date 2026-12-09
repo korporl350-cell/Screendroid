@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Screendroid Host GUI v1.1.2 (Beta estable) — Autor: KorCore Sym (GNU GPLv3)
+Screendroid Host GUI v1.1.3 (Beta estable) — Autor: KorCore Sym (GNU GPLv3)
 Aplicacion grafica simple y moderna para Windows (sin ventana CMD).
 Incluye:
   - Panel superior en vivo: FPS | Resolucion | Mbps | Latencia (RTT ms) + onda FPS
@@ -35,7 +35,7 @@ for _cand in (_REPO_ASSETS_HOST, _HERE):
 
 import usb_display_host as host  # noqa: E402
 
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 GUI_CHANNEL_LABEL = "Beta · Estable"
 
 # Modern dark Screendroid palette
