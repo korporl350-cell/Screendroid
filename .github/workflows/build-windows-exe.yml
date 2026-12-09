@@ -129,77 +129,32 @@ jobs:
           Write-Host "Platform-Tools verificados: $($adbCheck -join ' | ')"
           Get-ChildItem $bundleDir | Format-Table Name, Length -AutoSize
 
-      - name: Generate Windows icon (.ico) and PE version metadata
+      - name: Generate Windows icon (.ico)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           @'
-          import os, re
+          import os
           from PIL import Image
 
           os.makedirs("build_exe", exist_ok=True)
           src = "app/src/main/res/drawable/usb_display_icon_1796215405553.jpg"
           img = Image.open(src).convert("RGBA")
           img.save("build_exe/screendroid.ico", format="ICO", sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])
-
-          ver = os.environ["SCREENDROID_VERSION"]
-          parts = [int(x) for x in re.findall(r"\d+", ver)[:4]]
-          while len(parts) < 4:
-              parts.append(0)
-          vt = tuple(parts)
-          vstr = ".".join(str(x) for x in vt)
-
-          ver_info = f"""VSVersionInfo(
-            ffi=FixedFileInfo(
-              filevers={vt},
-              prodvers={vt},
-              mask=0x3f,
-              flags=0x0,
-              OS=0x40004,
-              fileType=0x1,
-              subtype=0x0,
-              date=(0, 0)
-            ),
-            kids=[
-              StringFileInfo([
-                StringTable(
-                  '040904B0',
-                  [
-                    StringStruct('CompanyName', 'KorCore Sym'),
-                    StringStruct('FileDescription', 'Screendroid Host (Windows GUI)'),
-                    StringStruct('FileVersion', '{vstr}'),
-                    StringStruct('InternalName', 'ScreendroidHost'),
-                    StringStruct('LegalCopyright', 'KorCore Sym - GNU GPLv3'),
-                    StringStruct('OriginalFilename', 'ScreendroidHost.exe'),
-                    StringStruct('ProductName', 'Screendroid'),
-                    StringStruct('ProductVersion', '{ver}')
-                  ]
-                )
-              ]),
-              VarFileInfo([VarStruct('Translation', [1033, 1200])])
-            ]
-          )
-          """
-          with open("build_exe/version_info.txt", "w", encoding="ascii") as fh:
-              fh.write(ver_info)
-          print("Icono y version_info.txt generados para", vstr)
+          print("Icono generado: build_exe/screendroid.ico")
           '@ | python -B -
 
       - name: Compile ScreendroidHost.exe (GUI) with PyInstaller
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          python -m PyInstaller `
+          pyinstaller `
             --noconfirm `
             --clean `
             --onefile `
             --windowed `
             --name ScreendroidHost `
-            --distpath dist `
-            --workpath build_exe/pyi_work `
-            --specpath build_exe `
             --icon build_exe/screendroid.ico `
-            --version-file build_exe/version_info.txt `
             --paths app/src/main/assets/pc_host `
             --collect-all customtkinter `
             --add-data "build_exe/screendroid.ico;." `
@@ -209,7 +164,6 @@ jobs:
             --hidden-import usb_display_host `
             --hidden-import customtkinter `
             --hidden-import tkinter `
-            --hidden-import PIL._tkinter_finder `
             --hidden-import PIL.Image `
             --hidden-import PIL.ImageDraw `
             --hidden-import PIL.ImageTk `
