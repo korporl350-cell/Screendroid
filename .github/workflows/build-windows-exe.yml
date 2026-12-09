@@ -58,7 +58,10 @@ jobs:
           host_src = host_path.read_text(encoding="utf-8")
           assert f"v{ver}" in host_src, f"usb_display_host.py no contiene v{ver}"
 
-          for p, s in ((gui_path, gui_src), (host_path, host_src)):
+          pub_path = pathlib.Path("pc_host/publish_release.py")
+          pub_src = pub_path.read_text(encoding="utf-8")
+
+          for p, s in ((gui_path, gui_src), (host_path, host_src), (pub_path, pub_src)):
               ast.parse(s, filename=str(p))
 
           non_bmp = [(i + 1, c) for i, line in enumerate(gui_src.splitlines()) for c in line if ord(c) > 0xFFFF]
@@ -254,79 +257,13 @@ jobs:
       - name: Attach ScreendroidHost.exe, script .py and APK to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           GITHUB_REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          SCREENDROID_VERSION: ${{ env.SCREENDROID_VERSION }}
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:INPUT_RELEASE_TAG -ne "") {
-            $tag = $env:INPUT_RELEASE_TAG.Trim()
-          } elseif ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
-            $tag = $env:REF_NAME
-          } else {
-            $tag = "v$($env:SCREENDROID_VERSION)"
-          }
-          if (-not $tag.StartsWith("v")) {
-            $tag = "v$tag"
-          }
-
-          Write-Host "Publicando archivos en el release: $tag ($env:GITHUB_REPOSITORY)"
-          $assets = @(
-            "dist/ScreendroidHost.exe",
-            "dist/ScreendroidHost.exe.sha256",
-            "app/src/main/assets/pc_host/usb_display_host.py"
-          )
-          $apkPath = "releases/Screendroid-$tag.apk"
-          if (Test-Path $apkPath) {
-            $assets += $apkPath
-          } else {
-            Write-Warning "No se encontro APK en $apkPath; se publicara sin APK."
-          }
-
-          $notes = 'Incluye **ScreendroidHost.exe** para Windows x64 con **interfaz grafica en Beta (estable hasta el momento)**: telemetria en vivo **FPS / resolucion / Mbps / Latencia (ms)**, **reinicio rapido del bufer H.264/MJPEG (`[B]`)**, **selector aislado de dispositivo Android (`-s serial`)**, limpieza automatica con **`adb kill-server`** al cerrar, ventana autoajustable y redimensionable, atajos de teclado `1-9, A, B, W, C, F, R` y `adb.exe` integrado (sin instalar Python; modo consola clasico disponible con `--cli`), **usb_display_host.py** y el **APK Android** (modo **Estirar**, tacto corregido en **Llenar** y reinicio sincronizado del bufer). En Windows, si SmartScreen muestra un aviso la primera vez, pulsa *Más información -> Ejecutar de todas formas*.'
-
-          $ErrorActionPreference = 'Continue'
-          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = 'Stop'
-
-          if ($exists) {
-            gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
-            if ($LASTEXITCODE -ne 0) { throw "gh release upload fallo (exit=$LASTEXITCODE)" }
-            gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --prerelease=false --latest --notes $notes
-            if ($LASTEXITCODE -ne 0) { throw "gh release edit fallo (exit=$LASTEXITCODE)" }
-          } else {
-            gh release create $tag @assets `
-              --repo $env:GITHUB_REPOSITORY `
-              --target $env:GITHUB_SHA `
-              --title "Screendroid $tag" `
-              --latest `
-              --notes $notes
-            if ($LASTEXITCODE -ne 0) { throw "gh release create fallo (exit=$LASTEXITCODE)" }
-          }
-
-          $rel = gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName,url,isDraft,isPrerelease,isLatest,assets | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw "No se pudo verificar el release $tag" }
-
-          $exeAsset = $rel.assets | Where-Object { $_.name -eq "ScreendroidHost.exe" } | Select-Object -First 1
-          $assetNames = @($rel.assets | ForEach-Object { $_.name })
-          if ($rel.isDraft -or $null -eq $exeAsset -or $exeAsset.size -lt 10000000) {
-            throw "Verificacion fallida: isDraft=$($rel.isDraft), assets=$($assetNames -join ', ')"
-          }
-
-          $directUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/ScreendroidHost.exe"
-          $latestUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/ScreendroidHost.exe"
-          Write-Host "Release verificado: $($rel.url) | isLatest=$($rel.isLatest) | assets=$($assetNames -join ', ')"
-          Write-Host "Descarga directa: $directUrl"
-
-          @(
-            "### ScreendroidHost.exe v$($env:SCREENDROID_VERSION) (GUI Beta · estable) publicado en ``$tag``"
-            ""
-            "- **Release:** $($rel.url) (``isLatest=$($rel.isLatest)``, ``isDraft=$($rel.isDraft)``)"
-            "- **Descarga directa ($tag):** $directUrl"
-            "- **Descarga directa (latest):** $latestUrl"
-            "- **Archivos adjuntos:** $($assetNames -join ', ')"
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          python -B pc_host/publish_release.py
