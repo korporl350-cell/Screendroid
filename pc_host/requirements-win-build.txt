@@ -1,0 +1,10 @@
+pyinstaller>=6.10.0
+pyinstaller-hooks-contrib>=2024.8
+customtkinter>=5.2.2
+mss>=9.0.1
+pillow>=10.4.0
+pynput>=1.7.7
+pyaudiowpatch>=0.2.12.6
+numpy>=1.26.4
+opencv-python-headless>=4.10.0
+PyTurboJPEG>=1.7.5

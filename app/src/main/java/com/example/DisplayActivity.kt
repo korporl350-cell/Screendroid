@@ -66,6 +66,26 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         hideOsdMenu(animate = true)
     }
 
+    private val surfaceLayoutRunnable = Runnable {
+        if (!isFinishing) {
+            updateSurfaceLayoutSize()
+        }
+    }
+
+    private val surfaceFrameRateRunnable = Runnable {
+        if (!isFinishing && ::videoSurface.isInitialized && videoSurface.visibility == View.VISIBLE) {
+            val s = sessionManager.getSettings()
+            val target = maxOf(s.targetFps, sessionManager.getStatus().targetFps)
+            HighRefreshHelper.applySurfaceFrameRate(
+                videoSurface.holder.surface,
+                target.coerceIn(30, 240),
+                s.preferHighRefreshDisplay
+            )
+        }
+    }
+
+    private var initialWindowSetupDone = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
@@ -73,7 +93,6 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         val settings = sessionManager.getSettings()
 
         applyRequestedOrientation()
-        applyHighRefreshHint(settings.targetFps, settings.preferHighRefreshDisplay)
         if (settings.keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
@@ -84,6 +103,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             }
         }
         if (Build.VERSION.SDK_INT >= 30) {
+            @Suppress("DEPRECATION")
             window.setDecorFitsSystemWindows(false)
         }
 
@@ -92,14 +112,20 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         wireSurfaceTouch()
         wireOsdControls()
         applyImmersiveMode()
+        applyHighRefreshHint(settings.targetFps, settings.preferHighRefreshDisplay)
+        initialWindowSetupDone = true
     }
 
     override fun onResume() {
         super.onResume()
         val s = sessionManager.getSettings()
         applyRequestedOrientation()
-        applyHighRefreshHint(maxOf(s.targetFps, sessionManager.getStatus().targetFps), s.preferHighRefreshDisplay)
-        applyImmersiveMode()
+        if (initialWindowSetupDone) {
+            initialWindowSetupDone = false
+        } else {
+            applyHighRefreshHint(maxOf(s.targetFps, sessionManager.getStatus().targetFps), s.preferHighRefreshDisplay)
+            applyImmersiveMode()
+        }
         sessionManager.startListening()
         sessionManager.checkExistingAccessories()
         sessionManager.addListener(this)
@@ -108,6 +134,8 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(autoHideOsdRunnable)
+        handler.removeCallbacks(surfaceLayoutRunnable)
+        handler.removeCallbacks(surfaceFrameRateRunnable)
         sessionManager.removeListener(this)
     }
 
@@ -153,9 +181,21 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             val oldH = oldBottom - oldTop
             if (newW > 0 && newH > 0 && (newW != oldW || newH != oldH)) {
                 sessionManager.setTabletScreenSize(newW, newH)
-                displayRoot.post { updateSurfaceLayoutSize() }
+                if (videoSurface.visibility == View.VISIBLE) {
+                    scheduleSurfaceLayoutUpdate()
+                }
             }
         }
+    }
+
+    private fun scheduleSurfaceLayoutUpdate() {
+        handler.removeCallbacks(surfaceLayoutRunnable)
+        handler.post(surfaceLayoutRunnable)
+    }
+
+    private fun scheduleSurfaceFrameRateUpdate() {
+        handler.removeCallbacks(surfaceFrameRateRunnable)
+        handler.post(surfaceFrameRateRunnable)
     }
 
     private var suppressTouchUntilLift = false
@@ -299,7 +339,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             val next = s.scaleMode.next()
             sessionManager.updateSettings(s.copy(scaleMode = next))
             updateOsdButtons()
-            updateSurfaceLayoutSize()
+            scheduleSurfaceLayoutUpdate()
             resetOsdAutoHide()
         }
 
@@ -488,6 +528,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     }
 
     private fun updateSurfaceLayoutSize() {
+        if (videoSurface.visibility != View.VISIBLE) return
         val rootW = displayRoot.width
         val rootH = displayRoot.height
         if (rootW <= 0 || rootH <= 0) return
@@ -573,19 +614,20 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     // --- SurfaceHolder.Callback ---
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        val s = sessionManager.getSettings()
-        applyHighRefreshHint(maxOf(s.targetFps, sessionManager.getStatus().targetFps), s.preferHighRefreshDisplay, forceSurface = true)
-        updateSurfaceLayoutSize()
+        // Attach surface without blocking or mutating SurfaceHolder synchronously mid-SurfaceSyncGroup
         sessionManager.attachSurface(holder)
+        scheduleSurfaceLayoutUpdate()
+        scheduleSurfaceFrameRateUpdate()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        val s = sessionManager.getSettings()
-        applyHighRefreshHint(maxOf(s.targetFps, sessionManager.getStatus().targetFps), s.preferHighRefreshDisplay, forceSurface = true)
         sessionManager.attachSurface(holder)
+        scheduleSurfaceFrameRateUpdate()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        handler.removeCallbacks(surfaceLayoutRunnable)
+        handler.removeCallbacks(surfaceFrameRateRunnable)
         sessionManager.detachSurface(holder)
     }
 
@@ -596,6 +638,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             status.codec != CodecType.NONE
         panelStandby.visibility = if (streamingActive) View.GONE else View.VISIBLE
         val desiredSurfaceVis = if (streamingActive) View.VISIBLE else View.GONE
+        val surfaceBecameVisible = (videoSurface.visibility != View.VISIBLE && desiredSurfaceVis == View.VISIBLE)
         if (videoSurface.visibility != desiredSurfaceVis) {
             videoSurface.visibility = desiredSurfaceVis
         }
@@ -605,7 +648,8 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         applyHighRefreshHint(desiredFps, currentSettings.preferHighRefreshDisplay)
 
         val scaleMode = currentSettings.scaleMode
-        if (status.videoWidth != lastVideoWidth ||
+        if (surfaceBecameVisible ||
+            status.videoWidth != lastVideoWidth ||
             status.videoHeight != lastVideoHeight ||
             scaleMode != lastScaleMode ||
             status.codec != lastCodec
@@ -614,7 +658,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             lastVideoHeight = status.videoHeight
             lastScaleMode = scaleMode
             lastCodec = status.codec
-            updateSurfaceLayoutSize()
+            scheduleSurfaceLayoutUpdate()
         }
 
         val res = if (status.videoWidth > 0) "${status.videoWidth}x${status.videoHeight}" else "--"

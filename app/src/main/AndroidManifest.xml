@@ -45,6 +45,7 @@
             android:name=".DisplayActivity"
             android:exported="false"
             android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:theme="@style/Theme.UsbDisplay.Fullscreen" />
 

@@ -11,8 +11,10 @@ import android.os.Process
 import android.view.SurfaceHolder
 import com.example.model.ScaleMode
 import com.example.protocol.DisplayProtocol
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Low-latency MJPEG decoder for legacy Android 4.1/4.2 (API 16+) tablets:
@@ -29,12 +31,15 @@ class MjpegSurfaceDecoder(
 
     private class FrameSlot(val data: ByteArray, val length: Int)
 
-    private val lock = Any()
+    private val stateLock = Any()
     private val latestFrame = AtomicReference<FrameSlot?>(null)
     private val running = AtomicBoolean(true)
-    private val wakeLock = Object()
+    private val wakeLock = ReentrantLock()
+    private val wakeCondition = wakeLock.newCondition()
 
+    @Volatile
     private var surfaceHolder: SurfaceHolder? = null
+    @Volatile
     private var scaleMode: ScaleMode = ScaleMode.FIT
     private var reusableBitmap: Bitmap? = null
     private var inBitmapSupported: Boolean = Build.VERSION.SDK_INT >= 19
@@ -63,32 +68,40 @@ class MjpegSurfaceDecoder(
 
     private val workerThread = Thread({
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
-        while (running.get()) {
-            val slot = latestFrame.getAndSet(null)
-            if (slot == null) {
-                synchronized(wakeLock) {
-                    if (running.get() && latestFrame.get() == null) {
-                        try {
-                            wakeLock.wait(50L)
-                        } catch (_: InterruptedException) {
-                            break
+        try {
+            while (running.get()) {
+                val slot = latestFrame.getAndSet(null)
+                if (slot == null) {
+                    wakeLock.lock()
+                    try {
+                        if (running.get() && latestFrame.get() == null) {
+                            try {
+                                wakeCondition.await(50L, TimeUnit.MILLISECONDS)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
                         }
+                    } finally {
+                        wakeLock.unlock()
                     }
+                    continue
                 }
-                continue
+                renderFrame(slot.data, slot.length)
             }
-            renderFrame(slot.data, slot.length)
+        } finally {
+            reusableBitmap?.recycle()
+            reusableBitmap = null
         }
     }, "MjpegTurboDecoder").apply { start() }
 
     override fun attachSurface(holder: SurfaceHolder, width: Int, height: Int) {
-        synchronized(lock) {
+        synchronized(stateLock) {
             surfaceHolder = holder
         }
     }
 
     override fun setScaleMode(scaleMode: ScaleMode) {
-        synchronized(lock) {
+        synchronized(stateLock) {
             this.scaleMode = scaleMode
         }
     }
@@ -103,8 +116,11 @@ class MjpegSurfaceDecoder(
         if (evicted != null) {
             framePool?.recycle(evicted.data)
         }
-        synchronized(wakeLock) {
-            wakeLock.notify()
+        wakeLock.lock()
+        try {
+            wakeCondition.signal()
+        } finally {
+            wakeLock.unlock()
         }
     }
 
@@ -115,50 +131,50 @@ class MjpegSurfaceDecoder(
             framePool?.recycle(data)
         } ?: return
 
-        synchronized(lock) {
-            if (!running.get()) {
-                if (bitmap !== reusableBitmap) bitmap.recycle()
-                return
-            }
-            val holder = surfaceHolder ?: run {
-                if (bitmap !== reusableBitmap) bitmap.recycle()
-                return
-            }
-            val surface = holder.surface
-            if (surface == null || !surface.isValid) {
-                if (bitmap !== reusableBitmap) bitmap.recycle()
-                return
-            }
+        val holder: SurfaceHolder?
+        val activeScale: ScaleMode
+        synchronized(stateLock) {
+            holder = surfaceHolder
+            activeScale = scaleMode
+        }
+        if (!running.get() || holder == null) {
+            if (bitmap !== reusableBitmap) bitmap.recycle()
+            return
+        }
+        val surface = holder.surface
+        if (surface == null || !surface.isValid) {
+            if (bitmap !== reusableBitmap) bitmap.recycle()
+            return
+        }
 
-            var canvas: Canvas? = null
-            try {
-                canvas = holder.lockCanvas()
-                if (canvas != null) {
-                    val cw = canvas.width
-                    val ch = canvas.height
-                    val bw = bitmap.width
-                    val bh = bitmap.height
-                    if (cw == bw && ch == bh) {
-                        // Zero-overdraw 1:1 blit: SurfaceFlinger scales the Surface on GPU hardware
-                        canvas.drawBitmap(bitmap, 0f, 0f, null)
-                    } else {
-                        canvas.drawColor(Color.BLACK)
-                        computeRects(bw, bh, cw, ch, scaleMode, srcRect, dstRect)
-                        canvas.drawBitmap(bitmap, srcRect, dstRect, fastPaint)
-                    }
-                    onFrameRendered()
+        var canvas: Canvas? = null
+        try {
+            canvas = holder.lockCanvas()
+            if (canvas != null) {
+                val cw = canvas.width
+                val ch = canvas.height
+                val bw = bitmap.width
+                val bh = bitmap.height
+                if (cw == bw && ch == bh) {
+                    // Zero-overdraw 1:1 blit: SurfaceFlinger scales the Surface on GPU hardware
+                    canvas.drawBitmap(bitmap, 0f, 0f, null)
+                } else {
+                    canvas.drawColor(Color.BLACK)
+                    computeRects(bw, bh, cw, ch, activeScale, srcRect, dstRect)
+                    canvas.drawBitmap(bitmap, srcRect, dstRect, fastPaint)
                 }
-            } catch (_: Exception) {
-            } finally {
-                if (canvas != null) {
-                    try {
-                        holder.unlockCanvasAndPost(canvas)
-                    } catch (_: Exception) {
-                    }
+                onFrameRendered()
+            }
+        } catch (_: Exception) {
+        } finally {
+            if (canvas != null) {
+                try {
+                    holder.unlockCanvasAndPost(canvas)
+                } catch (_: Exception) {
                 }
-                if (!inBitmapSupported && bitmap !== reusableBitmap && !bitmap.isRecycled) {
-                    bitmap.recycle()
-                }
+            }
+            if (!inBitmapSupported && bitmap !== reusableBitmap && !bitmap.isRecycled) {
+                bitmap.recycle()
             }
         }
     }
@@ -173,19 +189,20 @@ class MjpegSurfaceDecoder(
 
     override fun release() {
         running.set(false)
+        synchronized(stateLock) {
+            surfaceHolder = null
+        }
         val pending = latestFrame.getAndSet(null)
         if (pending != null) {
             framePool?.recycle(pending.data)
         }
-        synchronized(wakeLock) {
-            wakeLock.notifyAll()
+        wakeLock.lock()
+        try {
+            wakeCondition.signalAll()
+        } finally {
+            wakeLock.unlock()
         }
         workerThread.interrupt()
-        synchronized(lock) {
-            surfaceHolder = null
-            reusableBitmap?.recycle()
-            reusableBitmap = null
-        }
     }
 
     private fun decodeJpegRgb565(data: ByteArray, length: Int): Bitmap? {

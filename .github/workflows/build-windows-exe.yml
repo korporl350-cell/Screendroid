@@ -30,24 +30,81 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.12 (with pip cache)
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'pc_host/requirements-win-build.txt'
+
+      - name: Preflight integrity (version sync, BMP check & Python logic tests)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import ast, os, pathlib, re, sys, unittest.mock as mock
+
+          gradle = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          m = re.search(r'versionName\s*=\s*"([^"]+)"', gradle)
+          assert m, "No se encontro versionName en app/build.gradle.kts"
+          ver = m.group(1).strip()
+
+          gui_path = pathlib.Path("pc_host/screendroid_gui.py")
+          gui_src = gui_path.read_text(encoding="utf-8")
+          m_gui = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', gui_src)
+          assert m_gui and m_gui.group(1) == ver, f"Mismatch APP_VERSION ({m_gui.group(1) if m_gui else None}) != {ver}"
+
+          host_path = pathlib.Path("app/src/main/assets/pc_host/usb_display_host.py")
+          host_src = host_path.read_text(encoding="utf-8")
+          assert f"v{ver}" in host_src, f"usb_display_host.py no contiene v{ver}"
+
+          for p, s in ((gui_path, gui_src), (host_path, host_src)):
+              ast.parse(s, filename=str(p))
+
+          non_bmp = [(i + 1, c) for i, line in enumerate(gui_src.splitlines()) for c in line if ord(c) > 0xFFFF]
+          assert not non_bmp, f"Caracteres fuera de BMP (rompen Tcl/Tk Windows): {non_bmp[:5]}"
+
+          sys.path.insert(0, str(host_path.parent))
+          import usb_display_host as h
+          devs = h.parse_adb_devices_output(
+              "List of devices attached\n"
+              "TAB-1\tdevice model:Galaxy_Tab\n"
+              "PHONE-2\tunauthorized usb:1-2\n"
+          )
+          assert len(devs) == 2 and devs[0]["ready"] and not devs[1]["ready"]
+          with mock.patch.object(h, "scan_adb_devices", return_value=devs):
+              s, _ = h.resolve_adb_target("adb", selected_serial="TAB-1")
+              assert s == "TAB-1"
+          cfg = h.pack_config(1, 1280, 800, 60, flush_decoder=True)
+          assert (cfg[5] & h.FLAG_FLUSH_DECODER) != 0
+
+          env_path = os.environ.get("GITHUB_ENV")
+          if env_path:
+              with open(env_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"SCREENDROID_VERSION={ver}\n")
+          print(f"Preflight OK: Screendroid v{ver}")
+          '@ | python -B -
 
       - name: Install Python host dependencies and PyInstaller
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           python -m pip install --upgrade pip
-          pip install pyinstaller pyinstaller-hooks-contrib customtkinter mss pillow pynput pyaudiowpatch numpy opencv-python-headless PyTurboJPEG
+          pip install -r pc_host/requirements-win-build.txt
+          @'
+          import PyInstaller, customtkinter, tkinter, mss, pynput, pyaudiowpatch, numpy, cv2
+          from PIL import Image, ImageDraw, ImageTk, _tkinter_finder
+          print("Dependencias verificadas | PyInstaller:", PyInstaller.__version__, "| CTk:", customtkinter.__version__)
+          '@ | python -B -
 
-      - name: Download official Android Platform-Tools (adb.exe)
+      - name: Download & verify Android Platform-Tools (adb.exe + WinUSB DLLs)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $zipPath = "$env:RUNNER_TEMP\platform-tools-windows.zip"
           $extractDir = "$env:RUNNER_TEMP\platform-tools-extract"
           $bundleDir = "build_exe\platform-tools"
+          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 
           Invoke-WebRequest `
@@ -65,33 +122,84 @@ jobs:
             Copy-Item -Path $src -Destination (Join-Path $bundleDir $file) -Force
           }
 
-          Write-Host "Platform-Tools empaquetados:"
+          $adbCheck = & (Join-Path $bundleDir "adb.exe") version
+          if ($LASTEXITCODE -ne 0) {
+            throw "adb.exe descargado no ejecuto correctamente (exit=$LASTEXITCODE)"
+          }
+          Write-Host "Platform-Tools verificados: $($adbCheck -join ' | ')"
           Get-ChildItem $bundleDir | Format-Table Name, Length -AutoSize
 
-      - name: Generate Windows icon (.ico) from app icon
+      - name: Generate Windows icon (.ico) and PE version metadata
         shell: pwsh
         run: |
-          python -c "
-          import os
+          $ErrorActionPreference = 'Stop'
+          @'
+          import os, re
           from PIL import Image
-          os.makedirs('build_exe', exist_ok=True)
-          src = 'app/src/main/res/drawable/usb_display_icon_1796215405553.jpg'
-          img = Image.open(src).convert('RGBA')
-          img.save('build_exe/screendroid.ico', format='ICO', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])
-          print('Icon generated: build_exe/screendroid.ico')
-          "
+
+          os.makedirs("build_exe", exist_ok=True)
+          src = "app/src/main/res/drawable/usb_display_icon_1796215405553.jpg"
+          img = Image.open(src).convert("RGBA")
+          img.save("build_exe/screendroid.ico", format="ICO", sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])
+
+          ver = os.environ["SCREENDROID_VERSION"]
+          parts = [int(x) for x in re.findall(r"\d+", ver)[:4]]
+          while len(parts) < 4:
+              parts.append(0)
+          vt = tuple(parts)
+          vstr = ".".join(str(x) for x in vt)
+
+          ver_info = f"""VSVersionInfo(
+            ffi=FixedFileInfo(
+              filevers={vt},
+              prodvers={vt},
+              mask=0x3f,
+              flags=0x0,
+              OS=0x40004,
+              fileType=0x1,
+              subtype=0x0,
+              date=(0, 0)
+            ),
+            kids=[
+              StringFileInfo([
+                StringTable(
+                  '040904B0',
+                  [
+                    StringStruct('CompanyName', 'KorCore Sym'),
+                    StringStruct('FileDescription', 'Screendroid Host (Windows GUI)'),
+                    StringStruct('FileVersion', '{vstr}'),
+                    StringStruct('InternalName', 'ScreendroidHost'),
+                    StringStruct('LegalCopyright', 'KorCore Sym - GNU GPLv3'),
+                    StringStruct('OriginalFilename', 'ScreendroidHost.exe'),
+                    StringStruct('ProductName', 'Screendroid'),
+                    StringStruct('ProductVersion', '{ver}')
+                  ]
+                )
+              ]),
+              VarFileInfo([VarStruct('Translation', [1033, 1200])])
+            ]
+          )
+          """
+          with open("build_exe/version_info.txt", "w", encoding="ascii") as fh:
+              fh.write(ver_info)
+          print("Icono y version_info.txt generados para", vstr)
+          '@ | python -B -
 
       - name: Compile ScreendroidHost.exe (GUI) with PyInstaller
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          pyinstaller `
+          python -m PyInstaller `
             --noconfirm `
             --clean `
             --onefile `
             --windowed `
             --name ScreendroidHost `
+            --distpath dist `
+            --workpath build_exe/pyi_work `
+            --specpath build_exe `
             --icon build_exe/screendroid.ico `
+            --version-file build_exe/version_info.txt `
             --paths app/src/main/assets/pc_host `
             --collect-all customtkinter `
             --add-data "build_exe/screendroid.ico;." `
@@ -101,6 +209,7 @@ jobs:
             --hidden-import usb_display_host `
             --hidden-import customtkinter `
             --hidden-import tkinter `
+            --hidden-import PIL._tkinter_finder `
             --hidden-import PIL.Image `
             --hidden-import PIL.ImageDraw `
             --hidden-import PIL.ImageTk `
@@ -115,29 +224,68 @@ jobs:
             --exclude-module pytest `
             pc_host/screendroid_gui.py
 
-      - name: Smoke test ScreendroidHost.exe (GUI + adb.exe) and compute SHA-256
+          $exePath = "dist\ScreendroidHost.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "No se genero $exePath"
+          }
+          $bytes = (Get-Item $exePath).Length
+          if ($bytes -lt 10MB) {
+            throw "ScreendroidHost.exe es sospechosamente pequeno ($bytes bytes)"
+          }
+
+      - name: Exhaustive smoke test ScreendroidHost.exe and compute SHA-256
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = (Resolve-Path "dist\ScreendroidHost.exe").Path
-          if (-not (Test-Path $exe)) {
-            throw "No se genero dist\ScreendroidHost.exe"
-          }
           $smokeJson = Join-Path $env:RUNNER_TEMP "screendroid_smoke.json"
           if (Test-Path $smokeJson) { Remove-Item $smokeJson -Force }
-          $proc = Start-Process -FilePath $exe -ArgumentList "--smoke-test", $smokeJson -Wait -PassThru
-          if ($proc.ExitCode -ne 0 -or -not (Test-Path $smokeJson)) {
-            throw "Smoke test de ScreendroidHost.exe fallo (exit=$($proc.ExitCode))"
+
+          Stop-Process -Name "adb" -Force -ErrorAction SilentlyContinue
+          $proc = Start-Process -FilePath $exe -ArgumentList "--smoke-test", $smokeJson -PassThru
+          if (-not $proc.WaitForExit(30000)) {
+            try { $proc.Kill() } catch {}
+            throw "Smoke test de ScreendroidHost.exe excedio el limite de 30s"
           }
-          $smoke = Get-Content $smokeJson -Raw | ConvertFrom-Json
-          Write-Host "Smoke test JSON: $(Get-Content $smokeJson -Raw)"
-          if (-not $smoke.ok -or -not $smoke.adb_found -or -not $smoke.has_preset_120 -or -not $smoke.has_serial_flag -or -not $smoke.adb_parser_ok -or -not $smoke.latency_ok -or $null -eq $smoke.ctk_version -or $null -eq $smoke.tkinter_version) {
-            throw "Smoke test reporto fallo en componentes integrados"
+
+          if (Test-Path $smokeJson) {
+            $rawJson = Get-Content $smokeJson -Raw
+            Write-Host "Smoke test JSON:`n$rawJson"
+            $smoke = $rawJson | ConvertFrom-Json
+          } else {
+            throw "Smoke test termino (exit=$($proc.ExitCode)) sin generar $smokeJson"
           }
+
+          if ($proc.ExitCode -ne 0 -or -not $smoke.ok) {
+            $failed = ($smoke.failed_checks -join ', ')
+            throw "Smoke test fallo (exit=$($proc.ExitCode), failed_checks=[$failed])"
+          }
+
+          $expectedVer = $env:SCREENDROID_VERSION
+          if (
+            -not $smoke.adb_found `
+            -or -not $smoke.adb_bundled_ok `
+            -or -not $smoke.adb_version_ok `
+            -or -not $smoke.icon_found `
+            -or -not $smoke.pil_ok `
+            -or -not $smoke.has_preset_120 `
+            -or -not $smoke.has_serial_flag `
+            -or -not $smoke.humanizer_ok `
+            -or -not $smoke.adb_parser_ok `
+            -or -not $smoke.latency_ok `
+            -or -not $smoke.protocol_ok `
+            -or ($smoke.version -ne $expectedVer) `
+            -or $null -eq $smoke.ctk_version `
+            -or $null -eq $smoke.tkinter_version
+          ) {
+            throw "Smoke test incompleto o version distinta de $expectedVer"
+          }
+
+          Stop-Process -Name "adb" -Force -ErrorAction SilentlyContinue
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ScreendroidHost.exe" | Out-File -FilePath "dist\ScreendroidHost.exe.sha256" -Encoding ascii -NoNewline
           $sizeMb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
-          Write-Host "OK: ScreendroidHost.exe GUI ($sizeMb MB) | CTk=$($smoke.ctk_version) | Tk=$($smoke.tkinter_version) | SHA256: $hash"
+          Write-Host "OK: ScreendroidHost.exe v$expectedVer ($sizeMb MB) | CTk=$($smoke.ctk_version) | Tk=$($smoke.tkinter_version) | SHA256: $hash"
 
       - name: Upload executable artifact
         uses: actions/upload-artifact@v6
@@ -146,6 +294,7 @@ jobs:
           path: |
             dist/ScreendroidHost.exe
             dist/ScreendroidHost.exe.sha256
+          if-no-files-found: error
           retention-days: 90
 
       - name: Attach ScreendroidHost.exe, script .py and APK to GitHub Release
@@ -164,12 +313,10 @@ jobs:
           } elseif ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
             $tag = $env:REF_NAME
           } else {
-            $gradleText = Get-Content "app/build.gradle.kts" -Raw
-            if ($gradleText -match 'versionName\s*=\s*"([^"]+)"') {
-              $tag = "v$($Matches[1])"
-            } else {
-              throw "No se pudo leer versionName desde app/build.gradle.kts"
-            }
+            $tag = "v$($env:SCREENDROID_VERSION)"
+          }
+          if (-not $tag.StartsWith("v")) {
+            $tag = "v$tag"
           }
 
           Write-Host "Publicando archivos en el release: $tag ($env:GITHUB_REPOSITORY)"
@@ -181,9 +328,11 @@ jobs:
           $apkPath = "releases/Screendroid-$tag.apk"
           if (Test-Path $apkPath) {
             $assets += $apkPath
+          } else {
+            Write-Warning "No se encontro APK en $apkPath; se publicara sin APK."
           }
 
-          $notes = 'Incluye **ScreendroidHost.exe** para Windows x64 con **interfaz grafica en Beta (estable hasta el momento)**: telemetria en vivo **FPS / resolucion / Mbps / Latencia (ms)**, **reinicio rapido del bufer H.264/MJPEG (`[B]`)**, **selector aislado de dispositivo Android (`-s serial`)**, limpieza automatica con **`adb kill-server`** al cerrar, ventana autoajustable y redimensionable, atajos de teclado `1-9, A, B, W, C, F, R` y `adb.exe` integrado (sin instalar Python; modo consola clasico disponible con `--cli`), **usb_display_host.py** y el **APK Android** (ahora con modo de escala **Estirar** a pantalla completa sin recortes, tacto corregido en **Llenar** y soporte de reinicio de bufer remoto). En Windows, si SmartScreen muestra un aviso la primera vez, pulsa *Más información -> Ejecutar de todas formas*.'
+          $notes = 'Incluye **ScreendroidHost.exe** para Windows x64 con **interfaz grafica en Beta (estable hasta el momento)**: telemetria en vivo **FPS / resolucion / Mbps / Latencia (ms)**, **reinicio rapido del bufer H.264/MJPEG (`[B]`)**, **selector aislado de dispositivo Android (`-s serial`)**, limpieza automatica con **`adb kill-server`** al cerrar, ventana autoajustable y redimensionable, atajos de teclado `1-9, A, B, W, C, F, R` y `adb.exe` integrado (sin instalar Python; modo consola clasico disponible con `--cli`), **usb_display_host.py** y el **APK Android** (modo **Estirar**, tacto corregido en **Llenar** y reinicio sincronizado del bufer). En Windows, si SmartScreen muestra un aviso la primera vez, pulsa *Más información -> Ejecutar de todas formas*.'
 
           $ErrorActionPreference = 'Continue'
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
@@ -205,12 +354,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "gh release create fallo (exit=$LASTEXITCODE)" }
           }
 
-          # Verify the release is published, marked Latest, and includes ScreendroidHost.exe
           $rel = gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName,url,isDraft,isPrerelease,isLatest,assets | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw "No se pudo verificar el release $tag" }
 
+          $exeAsset = $rel.assets | Where-Object { $_.name -eq "ScreendroidHost.exe" } | Select-Object -First 1
           $assetNames = @($rel.assets | ForEach-Object { $_.name })
-          if ($rel.isDraft -or -not ($assetNames -contains "ScreendroidHost.exe")) {
+          if ($rel.isDraft -or $null -eq $exeAsset -or $exeAsset.size -lt 10000000) {
             throw "Verificacion fallida: isDraft=$($rel.isDraft), assets=$($assetNames -join ', ')"
           }
 
@@ -220,7 +369,7 @@ jobs:
           Write-Host "Descarga directa: $directUrl"
 
           @(
-            "### ScreendroidHost.exe (GUI Beta · estable) publicado en ``$tag``"
+            "### ScreendroidHost.exe v$($env:SCREENDROID_VERSION) (GUI Beta · estable) publicado en ``$tag``"
             ""
             "- **Release:** $($rel.url) (``isLatest=$($rel.isLatest)``, ``isDraft=$($rel.isDraft)``)"
             "- **Descarga directa ($tag):** $directUrl"

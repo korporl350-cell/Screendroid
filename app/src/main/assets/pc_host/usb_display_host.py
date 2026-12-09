@@ -3362,20 +3362,42 @@ def _stage_bundled_platform_tools(src_dir: str):
             except PermissionError:
                 # Existing adb.exe daemon is already running from cache_dir — keep using it.
                 pass
-        if os.path.isfile(cached_adb):
+        if os.path.isfile(cached_adb) and os.path.isfile(os.path.join(cache_dir, "AdbWinApi.dll")):
             return cached_adb
     except Exception:
         pass
     return src_adb
 
 
-def find_adb_executable():
-    """Finds adb in PATH, bundled PyInstaller platform-tools, next to the exe, or Android SDK."""
+def find_adb_executable(prefer_bundled: bool = False):
+    """
+    Finds adb reliably. In frozen ScreendroidHost.exe (or prefer_bundled=True),
+    prefers the bundled Google platform-tools binary first so outdated PATH adb.exe
+    installations never conflict with Screendroid.
+    """
+    is_frozen = bool(getattr(sys, "frozen", False))
+    if sys.platform == "win32" and (is_frozen or prefer_bundled):
+        exe_dir = os.path.dirname(sys.executable) if is_frozen else os.path.dirname(os.path.abspath(__file__))
+        local_candidates = [
+            os.path.join(exe_dir, "adb.exe"),
+            os.path.join(exe_dir, "platform-tools", "adb.exe"),
+        ]
+        for cand in local_candidates:
+            if cand and os.path.isfile(cand):
+                return cand
+
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            for sub in (os.path.join(meipass, "platform-tools"), meipass):
+                staged = _stage_bundled_platform_tools(sub)
+                if staged:
+                    return staged
+
     found = shutil.which("adb")
     if found:
         return found
     if sys.platform == "win32":
-        exe_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+        exe_dir = os.path.dirname(sys.executable) if is_frozen else os.path.dirname(os.path.abspath(__file__))
         local_candidates = [
             os.path.join(exe_dir, "adb.exe"),
             os.path.join(exe_dir, "platform-tools", "adb.exe"),

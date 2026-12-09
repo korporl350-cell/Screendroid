@@ -17,10 +17,12 @@ import io
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 
 import customtkinter as ctk
 
@@ -1801,10 +1803,102 @@ class ScreendroidDesktopApp(ctk.CTk):
             pass
 
 
+def _ensure_windows_console_for_cli():
+    """Attaches or allocates a Windows console when --cli is invoked from the --windowed .exe."""
+    if sys.platform != "win32":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        attached = bool(kernel32.AttachConsole(-1))
+        if not attached and not kernel32.GetConsoleWindow():
+            kernel32.AllocConsole()
+        if sys.stdout is None or getattr(sys.stdout, "closed", False):
+            sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        if sys.stderr is None or getattr(sys.stderr, "closed", False):
+            sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        if sys.stdin is None or getattr(sys.stdin, "closed", False):
+            sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def _show_fatal_startup_error(exc: Exception):
+    """Logs unexpected startup failures and notifies Windows users without needing CMD."""
+    err_details = traceback.format_exc()
+    log_dir = os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+        "Screendroid",
+    )
+    log_path = os.path.join(log_dir, "screendroid_gui_error.log")
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(f"Screendroid v{APP_VERSION} startup failure\n{err_details}")
+    except Exception:
+        log_path = None
+    msg = f"No se pudo iniciar Screendroid v{APP_VERSION}.\n\nDetalle: {exc}"
+    if log_path:
+        msg += f"\n\nRegistro guardado en:\n{log_path}"
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, msg, f"Screendroid v{APP_VERSION} - Error", 0x10)
+            return
+        except Exception:
+            pass
+    sys.stderr.write(msg + "\n")
+
+
 def _run_smoke_test(out_path: str) -> int:
-    adb_bin = host.find_adb_executable()
+    is_frozen = bool(getattr(sys, "frozen", False))
+    adb_bin = host.find_adb_executable(prefer_bundled=True)
+    adb_version_ok = False
+    adb_version_text = ""
+    if adb_bin and os.path.isfile(adb_bin):
+        try:
+            proc = subprocess.run(
+                [adb_bin, "version"],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                cwd=os.path.dirname(adb_bin) or None,
+                creationflags=getattr(host, "_WIN_SUBPROCESS_FLAGS", 0),
+            )
+            adb_version_text = (proc.stdout or proc.stderr or "").strip().splitlines()[0] if (proc.stdout or proc.stderr) else ""
+            adb_version_ok = (proc.returncode == 0 and "android debug bridge" in (proc.stdout or "").lower())
+        except Exception as exc:
+            adb_version_text = str(exc)
+
+    adb_bundled_ok = True
+    if is_frozen and sys.platform == "win32":
+        adb_low = (adb_bin or "").lower()
+        adb_bundled_ok = bool(adb_bin) and (
+            "screendroid" in adb_low
+            or (getattr(sys, "_MEIPASS", "").lower() in adb_low if getattr(sys, "_MEIPASS", None) else False)
+            or os.path.dirname(sys.executable).lower() in adb_low
+        )
+
+    icon_asset = _find_asset("screendroid.ico")
+    icon_found = bool(icon_asset) if is_frozen else True
+
+    pil_ok = False
+    try:
+        from PIL import Image, ImageDraw, ImageTk  # noqa: F401
+        sample_img = Image.new("RGBA", (32, 32), (0, 229, 255, 255))
+        rounded = _round_image_corners(sample_img, 8)
+        pil_ok = (rounded.size == (32, 32))
+    except Exception:
+        pil_ok = False
+
     help_text = host.build_arg_parser().format_help()
-    human_ok = "permiso" in _humanize_wait_message("error: device unauthorized", "adb").lower() or "autoriz" in _humanize_wait_message("error: device unauthorized", "adb").lower()
+    unauth_msg = _humanize_wait_message("error: device unauthorized", "adb").lower()
+    multi_msg = _humanize_wait_message("more than one device/emulator", "adb").lower()
+    offline_msg = _humanize_wait_message("error: device offline", "adb").lower()
+    human_ok = (
+        ("permitir" in unauth_msg or "permiso" in unauth_msg or "autoriz" in unauth_msg or "depuración usb" in unauth_msg)
+        and "varios" in multi_msg
+        and "offline" in offline_msg
+    )
+
     parsed_multi = host.parse_adb_devices_output(
         "List of devices attached\n"
         "SERIAL_OK\tdevice product:tab model:Galaxy_Tab_S transport_id:1\n"
@@ -1817,31 +1911,52 @@ def _run_smoke_test(out_path: str) -> int:
         and parsed_multi[1]["serial"] == "SERIAL_BAD"
         and parsed_multi[1]["ready"] is False
     )
-    lat_ok = _format_latency_badge(8.4)[0] == "8.4 ms"
-    result = {
-        "ok": True,
-        "version": APP_VERSION,
-        "channel": GUI_CHANNEL_LABEL,
-        "ctk_version": getattr(ctk, "__version__", None),
-        "tkinter_version": getattr(tk, "TkVersion", None),
+
+    lat_ok = _format_latency_badge(8.4) == ("8.4 ms", "Óptima", C_GREEN)
+    protocol_ok = False
+    try:
+        st = host.MonitorState(2)
+        st.record_rtt_ms(12.0)
+        st.request_decoder_reset()
+        cfg = host.pack_config(1, 1280, 800, 60, flush_decoder=True)
+        protocol_ok = (
+            st.get_latency_ms() is not None
+            and st.consume_decoder_reset() is True
+            and (cfg[5] & host.FLAG_FLUSH_DECODER) != 0
+        )
+    except Exception:
+        protocol_ok = False
+
+    checks = {
+        "has_ctk": bool(getattr(ctk, "__version__", None)),
+        "has_tkinter": getattr(tk, "TkVersion", None) is not None,
         "adb_found": bool(adb_bin),
+        "adb_bundled_ok": adb_bundled_ok,
+        "adb_version_ok": adb_version_ok if (is_frozen or bool(adb_bin)) else True,
+        "icon_found": icon_found,
+        "pil_ok": pil_ok,
         "has_preset_120": "--preset-120" in help_text,
         "has_serial_flag": "--serial" in help_text,
         "humanizer_ok": human_ok,
         "adb_parser_ok": multi_ok,
         "latency_ok": lat_ok,
-        "frozen": bool(getattr(sys, "frozen", False)),
+        "protocol_ok": protocol_ok,
     }
-    if (
-        not result["has_preset_120"]
-        or not result["has_serial_flag"]
-        or not result["ctk_version"]
-        or result["tkinter_version"] is None
-        or not result["humanizer_ok"]
-        or not result["adb_parser_ok"]
-        or not result["latency_ok"]
-    ):
-        result["ok"] = False
+    failed_checks = [name for name, passed in checks.items() if not passed]
+
+    result = {
+        "ok": len(failed_checks) == 0,
+        "failed_checks": failed_checks,
+        "version": APP_VERSION,
+        "channel": GUI_CHANNEL_LABEL,
+        "ctk_version": getattr(ctk, "__version__", None),
+        "tkinter_version": getattr(tk, "TkVersion", None),
+        "adb_path": adb_bin,
+        "adb_version": adb_version_text,
+        "icon_path": icon_asset,
+        "frozen": is_frozen,
+        **checks,
+    }
     if out_path:
         with open(out_path, "w", encoding="utf-8") as fh:
             json.dump(result, fh, indent=2)
@@ -1856,15 +1971,20 @@ def main():
         sys.exit(_run_smoke_test(out_file))
 
     if "--cli" in argv:
+        _ensure_windows_console_for_cli()
         sys.argv = [sys.argv[0]] + [a for a in argv if a != "--cli"]
         host.main()
         return
 
     auto_start = "--no-autostart" not in argv
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("dark-blue")
-    app = ScreendroidDesktopApp(auto_start=auto_start)
-    app.mainloop()
+    try:
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("dark-blue")
+        app = ScreendroidDesktopApp(auto_start=auto_start)
+        app.mainloop()
+    except Exception as exc:
+        _show_fatal_startup_error(exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,9 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     private val networkExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "UsbNetProbe").apply { isDaemon = true }
     }
+    private val decoderControlExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "DecoderSurfaceCtrl").apply { isDaemon = true }
+    }
     @Volatile
     private var settings: DisplaySettings = preferences.load()
     @Volatile
@@ -245,9 +248,22 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     }
 
     fun attachSurface(holder: SurfaceHolder) {
+        val decoder: VideoDecoder?
+        val w: Int
+        val h: Int
         synchronized(decoderLock) {
             attachedHolder = holder
-            activeDecoder?.attachSurface(holder, streamWidth, streamHeight)
+            decoder = activeDecoder
+            w = streamWidth
+            h = streamHeight
+        }
+        if (decoder is H264HardwareDecoder) {
+            // Avoid blocking UI main thread / SurfaceSyncGroup on synchronous MediaCodec.configure()
+            decoderControlExecutor.execute {
+                decoder.attachSurface(holder, w, h)
+            }
+        } else {
+            decoder?.attachSurface(holder, w, h)
         }
     }
 
@@ -414,9 +430,8 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                     notifyStreamActivated()
                 }
                 val ptsUs = (System.nanoTime() - streamStartNs) / 1000L
-                synchronized(decoderLock) {
-                    activeDecoder?.decodeFrame(packet.payload, packet.length, packet.flags, ptsUs)
-                }
+                val dec = synchronized(decoderLock) { activeDecoder }
+                dec?.decodeFrame(packet.payload, packet.length, packet.flags, ptsUs)
             }
             DisplayProtocol.TYPE_MJPEG_FRAME -> {
                 if (activeCodec != CodecType.MJPEG) {
@@ -433,14 +448,12 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                     notifyStreamActivated()
                 }
                 val ptsUs = (System.nanoTime() - streamStartNs) / 1000L
-                val dispatched = synchronized(decoderLock) {
-                    val dec = activeDecoder
-                    if (dec is MjpegSurfaceDecoder) {
-                        dec.decodeFrame(packet.payload, packet.length, packet.flags, ptsUs)
-                        true
-                    } else {
-                        false
-                    }
+                val dec = synchronized(decoderLock) { activeDecoder }
+                val dispatched = if (dec is MjpegSurfaceDecoder) {
+                    dec.decodeFrame(packet.payload, packet.length, packet.flags, ptsUs)
+                    true
+                } else {
+                    false
                 }
                 if (!dispatched && transport != TransportType.USB_UDP) {
                     videoFramePool.recycle(packet.payload)

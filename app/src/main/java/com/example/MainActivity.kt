@@ -219,14 +219,24 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         }
         cbUdpEnabled.isChecked = s.udpEnabled
         cbAutoOpenMonitor.isChecked = s.autoOpenMonitor
-        val caps = HighRefreshHelper.inspect(this)
-        val maxHz = kotlin.math.round(caps.maxRefreshHz).toInt()
-        val verdictShort = when (caps.feasibility) {
-            HighRefreshHelper.FeasibilityLevel.NATIVE_120 -> "Panel apto (nativo)"
-            HighRefreshHelper.FeasibilityLevel.NATIVE_90 -> "Hasta ${maxHz} Hz nativos"
-            HighRefreshHelper.FeasibilityLevel.LIMITED_60 -> "Panel físico ${maxHz} Hz (experimental)"
-        }
-        tvHighFpsSummary.text = "Objetivo: ${s.targetFps} FPS · Máx. pantalla: ${maxHz} Hz · $verdictShort\nDiagnóstico real del panel, prueba VSync y comandos PC."
+        val fastHz = HighRefreshHelper.getCurrentRefreshHz(this)
+        tvHighFpsSummary.text = "Objetivo: ${s.targetFps} FPS · Pantalla actual: ${fastHz} Hz\nDiagnóstico real del panel, prueba VSync y comandos PC."
+        val targetFpsSnapshot = s.targetFps
+        Thread({
+            val caps = HighRefreshHelper.inspect(applicationContext)
+            val maxHz = kotlin.math.round(caps.maxRefreshHz).toInt()
+            val verdictShort = when (caps.feasibility) {
+                HighRefreshHelper.FeasibilityLevel.NATIVE_120 -> "Panel apto (nativo)"
+                HighRefreshHelper.FeasibilityLevel.NATIVE_90 -> "Hasta ${maxHz} Hz nativos"
+                HighRefreshHelper.FeasibilityLevel.LIMITED_60 -> "Panel físico ${maxHz} Hz (experimental)"
+            }
+            val summary = "Objetivo: $targetFpsSnapshot FPS · Máx. pantalla: ${maxHz} Hz · $verdictShort\nDiagnóstico real del panel, prueba VSync y comandos PC."
+            runOnUiThread {
+                if (!isFinishing) {
+                    tvHighFpsSummary.text = summary
+                }
+            }
+        }, "HighFpsSummaryProbe").start()
         updatingUi = false
     }
 
