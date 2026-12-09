@@ -41,6 +41,7 @@ object DisplayProtocol {
 
     const val FLAG_CODEC_CONFIG: Int = 0x01
     const val FLAG_KEYFRAME: Int = 0x02
+    const val FLAG_FLUSH_DECODER: Int = 0x04
 
     const val TOUCH_DOWN: Byte = 0x00
     const val TOUCH_MOVE: Byte = 0x01

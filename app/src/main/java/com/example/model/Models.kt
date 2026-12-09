@@ -28,9 +28,16 @@ enum class CodecPreference(val id: Int, val label: String) {
     }
 }
 
-enum class ScaleMode(val id: Int, val label: String) {
-    FIT(0, "Ajustar (Mantener aspecto)"),
-    FILL(1, "Llenar pantalla");
+enum class ScaleMode(val id: Int, val label: String, val shortLabel: String) {
+    FIT(0, "Ajustar (Mantener aspecto)", "Ajustar"),
+    FILL(1, "Llenar (Recortar bordes)", "Llenar"),
+    STRETCH(2, "Estirar (Pantalla completa sin recortes)", "Estirar");
+
+    fun next(): ScaleMode = when (this) {
+        FIT -> STRETCH
+        STRETCH -> FILL
+        FILL -> FIT
+    }
 
     companion object {
         fun fromId(id: Int): ScaleMode =

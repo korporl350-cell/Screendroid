@@ -102,6 +102,7 @@ jobs:
             --hidden-import customtkinter `
             --hidden-import tkinter `
             --hidden-import PIL.Image `
+            --hidden-import PIL.ImageDraw `
             --hidden-import PIL.ImageTk `
             --hidden-import pynput.mouse._win32 `
             --hidden-import pynput.keyboard._win32 `
@@ -130,7 +131,7 @@ jobs:
           }
           $smoke = Get-Content $smokeJson -Raw | ConvertFrom-Json
           Write-Host "Smoke test JSON: $(Get-Content $smokeJson -Raw)"
-          if (-not $smoke.ok -or -not $smoke.adb_found -or -not $smoke.has_preset_120 -or $null -eq $smoke.ctk_version -or $null -eq $smoke.tkinter_version) {
+          if (-not $smoke.ok -or -not $smoke.adb_found -or -not $smoke.has_preset_120 -or -not $smoke.has_serial_flag -or -not $smoke.adb_parser_ok -or -not $smoke.latency_ok -or $null -eq $smoke.ctk_version -or $null -eq $smoke.tkinter_version) {
             throw "Smoke test reporto fallo en componentes integrados"
           }
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -182,7 +183,7 @@ jobs:
             $assets += $apkPath
           }
 
-          $notes = 'Incluye **ScreendroidHost.exe** para Windows x64 con **interfaz grafica** (pantalla superior de telemetria FPS/resolucion/Mbps, botones de control en vivo y `adb.exe` integrado, sin instalar Python), **usb_display_host.py** y el **APK Android**. En Windows, si SmartScreen muestra un aviso la primera vez, pulsa *Más información -> Ejecutar de todas formas*.'
+          $notes = 'Incluye **ScreendroidHost.exe** para Windows x64 con **interfaz grafica en Beta (estable hasta el momento)**: telemetria en vivo **FPS / resolucion / Mbps / Latencia (ms)**, **reinicio rapido del bufer H.264/MJPEG (`[B]`)**, **selector aislado de dispositivo Android (`-s serial`)**, limpieza automatica con **`adb kill-server`** al cerrar, ventana autoajustable y redimensionable, atajos de teclado `1-9, A, B, W, C, F, R` y `adb.exe` integrado (sin instalar Python; modo consola clasico disponible con `--cli`), **usb_display_host.py** y el **APK Android** (ahora con modo de escala **Estirar** a pantalla completa sin recortes, tacto corregido en **Llenar** y soporte de reinicio de bufer remoto). En Windows, si SmartScreen muestra un aviso la primera vez, pulsa *Más información -> Ejecutar de todas formas*.'
 
           $ErrorActionPreference = 'Continue'
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
@@ -192,7 +193,7 @@ jobs:
           if ($exists) {
             gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload fallo (exit=$LASTEXITCODE)" }
-            gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --prerelease=false --latest
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --prerelease=false --latest --notes $notes
             if ($LASTEXITCODE -ne 0) { throw "gh release edit fallo (exit=$LASTEXITCODE)" }
           } else {
             gh release create $tag @assets `
@@ -219,7 +220,7 @@ jobs:
           Write-Host "Descarga directa: $directUrl"
 
           @(
-            "### ScreendroidHost.exe publicado en ``$tag``"
+            "### ScreendroidHost.exe (GUI Beta · estable) publicado en ``$tag``"
             ""
             "- **Release:** $($rel.url) (``isLatest=$($rel.isLatest)``, ``isDraft=$($rel.isDraft)``)"
             "- **Descarga directa ($tag):** $directUrl"

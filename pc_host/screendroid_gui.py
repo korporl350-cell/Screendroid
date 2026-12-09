@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
-Screendroid Host GUI v1.1.2 — Autor: KorCore Sym (GNU GPLv3)
+Screendroid Host GUI v1.1.2 (Beta estable) — Autor: KorCore Sym (GNU GPLv3)
 Aplicacion grafica simple y moderna para Windows (sin ventana CMD).
-Incluye pantalla superior con FPS, resolucion y Mbps en vivo, y controles
-claros para usuarios cotidianos.
+Incluye:
+  - Panel superior en vivo: FPS | Resolucion | Mbps | Latencia (RTT ms) + onda FPS
+  - Boton de reinicio rapido del bufer H.264/MJPEG ([B]) junto a Conectar/Detener
+  - Selector aislado de dispositivo Android (actua solo con -s SERIAL elegido)
+  - Limpieza de forward al detener y `adb kill-server` garantizado al cerrar
+  - Autoajuste dinamico por DPI, redimensionado, scroll y atajos (1-9, A, W, C, F, B, R)
 """
 
+import atexit
 from collections import deque
 import ctypes
 import io
@@ -31,6 +36,7 @@ for _cand in (_REPO_ASSETS_HOST, _HERE):
 import usb_display_host as host  # noqa: E402
 
 APP_VERSION = "1.1.2"
+GUI_CHANNEL_LABEL = "Beta · Estable"
 
 # Modern dark Screendroid palette
 C_BG = "#070C12"
@@ -44,6 +50,8 @@ C_CYAN = "#00E5FF"
 C_CYAN_HOVER = "#3BEBFF"
 C_CYAN_SOFT = "#0C3848"
 C_CYAN_TEXT = "#7FEFFF"
+C_BETA_BG = "#0C2D36"
+C_BETA_BORDER = "#1E7989"
 C_GREEN = "#22E58B"
 C_GREEN_SOFT = "#0C3526"
 C_AMBER = "#FFB020"
@@ -57,6 +65,8 @@ C_DARK_TEXT = "#041218"
 FONT_UI = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 FONT_NUM = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 FONT_MONO = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
+
+_NO_DEVICES_LABEL = "Ningún dispositivo Android detectado"
 
 
 def _apply_windows_dark_titlebar(window):
@@ -91,32 +101,76 @@ def _find_asset(filename: str):
     return None
 
 
+def _round_image_corners(pil_img, radius: int):
+    """Applies a smooth anti-aliased rounded alpha mask so the logo blends into C_BG."""
+    from PIL import Image, ImageDraw
+    size = pil_img.size
+    scale = 4
+    big = (size[0] * scale, size[1] * scale)
+    mask = Image.new("L", big, 0)
+    draw = ImageDraw.Draw(mask)
+    draw.rounded_rectangle((0, 0, big[0] - 1, big[1] - 1), radius=radius * scale, fill=255)
+    mask = mask.resize(size, Image.LANCZOS)
+    out = pil_img.convert("RGBA")
+    existing_alpha = out.getchannel("A")
+    combined = Image.composite(existing_alpha, Image.new("L", size, 0), mask)
+    out.putalpha(combined)
+    return out
+
+
 def _humanize_wait_message(raw: str, mode: str) -> str:
     """Translates technical ADB / socket messages into plain, friendly Spanish."""
     low = (raw or "").lower()
     if mode == "adb":
-        if "unauthorized" in low:
-            return "Acepta el permiso USB que apareció en la pantalla de tu tablet."
+        if "unauthorized" in low or "sin autorizacion" in low:
+            return "Acepta 'Permitir depuración USB' en el dispositivo seleccionado."
         if "offline" in low:
-            return "Tablet sin respuesta. Desconecta y vuelve a conectar el cable USB."
+            return "El dispositivo elegido no responde (offline). Reconecta su cable USB."
+        if "no detectado" in low:
+            return "El dispositivo elegido no está conectado por USB en este momento."
         if "no devices" in low or "not found" in low or "sin dispositivo" in low:
             return "Conecta tu tablet por cable USB y activa la depuración USB."
         if "more than one" in low:
-            return "Hay más de un dispositivo USB conectado. Deja solo la tablet."
+            return "Hay varios Android conectados. Elige tu tablet en 'Dispositivo Android'."
         if "no se encontro 'adb'" in low:
             return "Falta el controlador USB (adb). Usa modo Wi-Fi o reinstala la app."
         if "tardo mas" in low or "timed out" in low or "timeout" in low:
-            return "Esperando respuesta de tu tablet por cable USB..."
-        if "refused" in low or "rechaz" in low or "10061" in low or "closed" in low or "reset" in low or "interrumpida" in low:
-            return "Cable listo. Abre la app Screendroid en tu tablet para iniciar."
-        return "Buscando tu tablet por cable USB..."
+            return "Esperando respuesta del dispositivo elegido por cable USB..."
+        if (
+            "refused" in low
+            or "rechaz" in low
+            or "10061" in low
+            or "closed" in low
+            or "reset" in low
+            or "interrumpida" in low
+        ):
+            return "Cable listo. Abre Screendroid en tu dispositivo elegido para iniciar."
+        return "Buscando el dispositivo elegido por cable USB..."
     if mode in ("tcp", "udp"):
         if "refused" in low or "10061" in low:
             return "Abre Screendroid en tu tablet y verifica que la IP sea correcta."
         if "timed out" in low or "timeout" in low or "unreachable" in low:
             return "No se alcanza la tablet. Revisa que estén en la misma red o IP."
         return "Conectando con la tablet por red..."
-    return "Buscando tablet por USB directo..."
+    return "Buscando dispositivo seleccionado por USB directo..."
+
+
+def _format_latency_badge(latency_ms, dropped: int = 0) -> tuple:
+    """Returns (value_text, subtitle_text, color) for the live Latency KPI card."""
+    if latency_ms is None:
+        return ("--", "USB / red", C_CYAN)
+    val = max(0.1, float(latency_ms))
+    val_txt = f"{val:.1f} ms" if val < 10.0 else f"{val:.0f} ms"
+    if val < 15.0:
+        col, tier = C_GREEN, "Óptima"
+    elif val < 35.0:
+        col, tier = C_CYAN, "Fluida"
+    elif val < 75.0:
+        col, tier = C_AMBER, "Media"
+    else:
+        col, tier = C_RED, "Alta"
+    sub = f"Desc: {dropped}" if dropped > 0 else tier
+    return (val_txt, sub, col)
 
 
 class _SilentLogCapture(io.TextIOBase):
@@ -152,9 +206,9 @@ class _SilentLogCapture(io.TextIOBase):
 
 
 class MiniFpsWave(tk.Canvas):
-    """Clean, subtle live FPS wave graph inside the top telemetry display."""
+    """Clean, subtle live FPS wave graph with safe DPI padding and +30% vertical headroom."""
 
-    def __init__(self, parent, height: int = 34):
+    def __init__(self, parent, height: int = 38):
         super().__init__(
             parent,
             height=height,
@@ -179,41 +233,56 @@ class MiniFpsWave(tk.Canvas):
 
     def redraw(self):
         self.delete("all")
-        w = max(2, self.winfo_width())
-        h = max(2, self.winfo_height())
+        w = max(20, self.winfo_width())
+        h = max(16, self.winfo_height())
+        pad_l = 6
+        pad_r = 10
+        pad_t = 9
+        pad_b = 5
+        plot_w = max(4, w - pad_l - pad_r)
+        plot_h = max(4, h - pad_t - pad_b)
+        base_y = h - pad_b
+
         if len(self._samples) < 2:
-            self.create_line(10, h * 0.65, w - 10, h * 0.65, fill="#113143", width=1, dash=(4, 4))
+            mid_y = pad_t + plot_h * 0.62
+            self.create_line(pad_l, mid_y, w - pad_r, mid_y, fill="#113143", width=1, dash=(4, 4))
             return
 
-        max_v = max(self._target * 1.15, max(self._samples) * 1.08, 30.0)
-        ty = h - 4 - (self._target / max_v) * (h - 8)
-        self.create_line(0, ty, w, ty, fill="#154457", dash=(3, 4))
+        peak = max(self._samples)
+        max_v = max(self._target * 1.30, peak * 1.18, 30.0)
+        ty = base_y - (self._target / max_v) * plot_h
+        ty = max(pad_t, min(base_y, ty))
+        self.create_line(pad_l, ty, w - pad_r, ty, fill="#184C61", dash=(3, 4))
 
-        step = (w - 4) / max(1, self._samples.maxlen - 1)
-        x0 = w - 2 - step * (len(self._samples) - 1)
+        step = plot_w / max(1, self._samples.maxlen - 1)
+        x0 = (w - pad_r) - step * (len(self._samples) - 1)
         pts = []
         for i, val in enumerate(self._samples):
-            x = x0 + i * step
-            y = max(3, min(h - 3, h - 3 - (val / max_v) * (h - 8)))
+            x = max(pad_l, min(w - pad_r, x0 + i * step))
+            y = base_y - (val / max_v) * plot_h
+            y = max(pad_t, min(base_y, y))
             pts.append((x, y))
 
-        poly = [(pts[0][0], h)] + pts + [(pts[-1][0], h)]
+        poly = [(pts[0][0], base_y)] + pts + [(pts[-1][0], base_y)]
         self.create_polygon([c for p in poly for c in p], fill="#0B3546", outline="")
-        self.create_line([c for p in pts for c in p], fill=C_CYAN, width=2, smooth=True)
+        self.create_line([c for p in pts for c in p], fill=C_CYAN, width=2, smooth=False)
         lx, ly = pts[-1]
-        self.create_oval(lx - 3, ly - 3, lx + 3, ly + 3, fill=C_GREEN, outline=C_HERO)
+        r = 3.5
+        self.create_oval(lx - r, ly - r, lx + r, ly + r, fill=C_GREEN, outline=C_HERO, width=1)
 
 
 class ScreendroidDesktopApp(ctk.CTk):
-    BASE_HEIGHT = 605
-    ADV_EXTRA_HEIGHT = 178
+    DEFAULT_WIDTH = 648
+    MIN_WIDTH = 550
+    MIN_HEIGHT = 510
 
     def __init__(self, auto_start: bool = True):
         super().__init__(fg_color=C_BG)
-        self.title("Screendroid")
-        self.resizable(False, False)
+        self.title(f"Screendroid v{APP_VERSION} ({GUI_CHANNEL_LABEL})")
+        self.resizable(True, True)
+        self.minsize(self.MIN_WIDTH, self.MIN_HEIGHT)
 
-        self._events = queue.Queue(maxsize=300)
+        self._events = queue.Queue(maxsize=320)
         self._logs = deque(maxlen=400)
         self._orig_stdout = sys.stdout
         self._orig_stderr = sys.stderr
@@ -224,16 +293,20 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._worker = None
         self._running = False
         self._closing = False
-        self._status_code = "idle"
+        self._adb_cleaned = False
+        self._status_code = "idle"  # idle | waiting | connecting | live
         self._pulse = True
         self._adv_open = False
         self._log_window = None
         self._logo_img = None
+        self._scrollable = False
+        self._has_centered = False
 
-        # App state
+        # App & isolated device state
         self._mode = "adb"
         self._selected_monitor = 2
         self._active_monitor = 2
+        self._last_banner_monitor = -1
         self._monitors = []
         self._tablet_size = (0, 0)
         self._target_fps = 60
@@ -241,34 +314,111 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._h264_available = False
         self._quality_override = None
         self._preset_120 = False
+        self._last_dropped = 0
+        self._last_latency_ms = None
+
+        self._adb_devices = []
+        self._dev_label_to_serial = {}
+        self._selected_serial = None
+        self._bound_adb = None  # (adb_bin, serial, port)
+        self._dev_scan_inflight = False
+        self._initial_autostart_pending = auto_start
+
         self._audio_var = ctk.BooleanVar(value=True)
         self._win_vol_var = ctk.BooleanVar(value=True)
         self._match_res_var = ctk.BooleanVar(value=True)
         self._ip_var = ctk.StringVar(value="192.168.42.129")
         self._port_var = ctk.StringVar(value="27183")
-        self._audio_device_hint = "Se escucha en la tablet"
 
-        self._center_window(590, self.BASE_HEIGHT)
         self._load_icon()
         self._build_ui()
+        self._bind_shortcuts()
         _apply_windows_dark_titlebar(self)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        atexit.register(self._atexit_kill_adb)
 
-        # Quick initial hardware detection
+        # Quick initial hardware + isolated ADB device scan
         self._refresh_monitors(initial=True)
         self._h264_available = host.check_ffmpeg_h264_usable()
+        self._trigger_adb_scan_async(initial_scan=True)
+
+        # Fit accurately after Tk computes real DPI-scaled widget heights
+        self._fit_window_to_content(center=True)
+        self.after(60, lambda: self._fit_window_to_content(center=False))
 
         self.after(90, self._poll_events)
         self.after(700, self._tick_pulse)
-        if auto_start:
-            self.after(320, self.start_streaming)
+        self.after(3000, self._periodic_device_scan)
 
-    def _center_window(self, width: int, height: int):
-        sw = self.winfo_screenwidth()
-        sh = self.winfo_screenheight()
-        x = max(0, (sw - width) // 2)
-        y = max(0, (sh - height) // 2 - 20)
-        self.geometry(f"{width}x{height}+{x}+{y}")
+    def _window_scaling(self) -> float:
+        try:
+            s = float(self._get_window_scaling())
+            return s if s > 0.2 else 1.0
+        except Exception:
+            return 1.0
+
+    def _fit_window_to_content(self, center: bool = False):
+        """Auto-fits window height to rendered content across all Windows DPI levels."""
+        if self._closing:
+            return
+        try:
+            self.update_idletasks()
+            scale = self._window_scaling()
+            req_h_phys = self._content.winfo_reqheight()
+            req_h_log = int((req_h_phys / scale) + 12)
+
+            screen_w_log = int(self.winfo_screenwidth() / scale)
+            screen_h_log = int(self.winfo_screenheight() / scale)
+            max_h_log = max(self.MIN_HEIGHT, screen_h_log - 84)
+            target_h = max(self.MIN_HEIGHT, min(req_h_log, max_h_log))
+
+            cur_w_phys = self.winfo_width()
+            cur_w_log = int(cur_w_phys / scale) if cur_w_phys > 100 else self.DEFAULT_WIDTH
+            target_w = max(self.MIN_WIDTH, cur_w_log if self._has_centered else self.DEFAULT_WIDTH)
+            target_w = min(target_w, max(self.MIN_WIDTH, screen_w_log - 40))
+
+            if center or not self._has_centered:
+                x = max(0, (screen_w_log - target_w) // 2)
+                y = max(0, (screen_h_log - target_h) // 2 - 18)
+                self.geometry(f"{target_w}x{target_h}+{x}+{y}")
+                self._has_centered = True
+            else:
+                self.geometry(f"{target_w}x{target_h}")
+            self._update_scroll_visibility()
+        except Exception:
+            pass
+
+    def _update_scroll_visibility(self):
+        """Shows a sleek vertical scrollbar only when the window is shorter than content."""
+        if self._closing:
+            return
+        try:
+            canvas_h = self._canvas.winfo_height()
+            content_h = self._content.winfo_reqheight()
+            self._canvas.configure(scrollregion=(0, 0, self._canvas.winfo_width(), content_h))
+            need_scroll = (canvas_h > 40) and (content_h > canvas_h + 2)
+            self._scrollable = need_scroll
+            if need_scroll:
+                if not self._scrollbar.winfo_ismapped():
+                    self._scrollbar.pack(side="right", fill="y", pady=6, padx=(0, 3))
+            else:
+                if self._scrollbar.winfo_ismapped():
+                    self._scrollbar.pack_forget()
+                self._canvas.yview_moveto(0.0)
+        except Exception:
+            pass
+
+    def _on_canvas_configure(self, event):
+        self._canvas.itemconfigure(self._canvas_win, width=event.width)
+        self._update_scroll_visibility()
+
+    def _on_mousewheel(self, event):
+        if not self._scrollable or self._closing:
+            return
+        delta = getattr(event, "delta", 0)
+        if delta != 0:
+            step = -1 if delta > 0 else 1
+            self._canvas.yview_scroll(step * 2, "units")
 
     def _load_icon(self):
         ico = _find_asset("screendroid.ico")
@@ -279,25 +429,50 @@ class ScreendroidDesktopApp(ctk.CTk):
                 pass
         try:
             from PIL import Image
-            img_path = ico or _find_asset("usb_display_icon_1796215405553.jpg")
+            img_path = _find_asset("usb_display_icon_1796215405553.jpg") or ico
             if img_path:
-                pil_img = Image.open(img_path).convert("RGBA")
-                self._logo_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(38, 38))
+                pil_img = Image.open(img_path).convert("RGBA").resize((128, 128), Image.LANCZOS)
+                rounded = _round_image_corners(pil_img, radius=28)
+                self._logo_img = ctk.CTkImage(light_image=rounded, dark_image=rounded, size=(40, 40))
         except Exception:
             self._logo_img = None
 
     def _build_ui(self):
-        root = ctk.CTkFrame(self, fg_color="transparent")
-        root.pack(fill="both", expand=True, padx=20, pady=16)
+        shell = ctk.CTkFrame(self, fg_color=C_BG, corner_radius=0)
+        shell.pack(fill="both", expand=True)
+
+        self._scrollbar = ctk.CTkScrollbar(
+            shell,
+            orientation="vertical",
+            width=10,
+            fg_color=C_BG,
+            button_color="#20354A",
+            button_hover_color="#2E4C68",
+        )
+        self._canvas = tk.Canvas(shell, bg=C_BG, highlightthickness=0, bd=0)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._scrollbar.configure(command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=self._scrollbar.set)
+
+        self._content = ctk.CTkFrame(self._canvas, fg_color=C_BG, corner_radius=0)
+        self._canvas_win = self._canvas.create_window((0, 0), window=self._content, anchor="nw")
+        self._canvas.bind("<Configure>", self._on_canvas_configure)
+        self._content.bind("<Configure>", lambda _e: self._update_scroll_visibility())
+        self.bind_all("<MouseWheel>", self._on_mousewheel)
+
+        root = ctk.CTkFrame(self._content, fg_color="transparent")
+        root.pack(fill="both", expand=True, padx=20, pady=15)
 
         # ---- 1. Header ----
         hdr = ctk.CTkFrame(root, fg_color="transparent")
-        hdr.pack(fill="x", pady=(0, 12))
+        hdr.pack(fill="x", pady=(0, 11))
 
         left = ctk.CTkFrame(hdr, fg_color="transparent")
         left.pack(side="left")
         if self._logo_img is not None:
-            ctk.CTkLabel(left, text="", image=self._logo_img).pack(side="left", padx=(0, 10))
+            ctk.CTkLabel(left, text="", image=self._logo_img, fg_color="transparent").pack(
+                side="left", padx=(0, 11)
+            )
         titles = ctk.CTkFrame(left, fg_color="transparent")
         titles.pack(side="left")
         t_row = ctk.CTkFrame(titles, fg_color="transparent")
@@ -315,31 +490,59 @@ class ScreendroidDesktopApp(ctk.CTk):
             padx=6,
             pady=1,
         ).pack(side="left", padx=(8, 0), pady=(2, 0))
+
+        beta_pill = ctk.CTkFrame(
+            t_row,
+            fg_color=C_BETA_BG,
+            border_color=C_BETA_BORDER,
+            border_width=1,
+            corner_radius=6,
+        )
+        beta_pill.pack(side="left", padx=(6, 0), pady=(2, 0))
+        ctk.CTkLabel(
+            beta_pill,
+            text=GUI_CHANNEL_LABEL,
+            font=(FONT_UI, 9, "bold"),
+            text_color=C_CYAN_TEXT,
+            height=18,
+            padx=6,
+        ).pack(padx=1, pady=0)
+
         ctk.CTkLabel(
             titles,
             text="Usa tu tablet como segunda pantalla",
             font=(FONT_UI, 11),
             text_color=C_MUTED,
-        ).pack(anchor="w")
+        ).pack(anchor="w", pady=(1, 0))
 
         self._status_pill = ctk.CTkFrame(
             hdr,
             fg_color=C_CARD,
             border_color=C_BORDER,
             border_width=1,
-            corner_radius=20,
+            corner_radius=18,
+            height=32,
         )
         self._status_pill.pack(side="right", pady=4)
         self._status_dot = ctk.CTkLabel(
-            self._status_pill, text="●", font=(FONT_UI, 11), text_color=C_MUTED, width=10
+            self._status_pill,
+            text="●",
+            font=(FONT_UI, 10),
+            text_color=C_MUTED,
+            width=10,
+            height=20,
         )
-        self._status_dot.pack(side="left", padx=(11, 4), pady=4)
+        self._status_dot.pack(side="left", padx=(11, 5), pady=5)
         self._status_text = ctk.CTkLabel(
-            self._status_pill, text="Listo", font=(FONT_UI, 11, "bold"), text_color=C_MUTED
+            self._status_pill,
+            text="Listo",
+            font=(FONT_UI, 11, "bold"),
+            text_color=C_MUTED,
+            height=20,
         )
-        self._status_text.pack(side="left", padx=(0, 12), pady=4)
+        self._status_text.pack(side="left", padx=(0, 12), pady=5)
 
-        # ---- 2. Top Live Screen (FPS | Resolución | Mbps) ----
+        # ---- 2. Top Live Telemetry Screen (FPS | Resolución | Mbps | Latencia) ----
         self._hero = ctk.CTkFrame(
             root,
             fg_color=C_HERO,
@@ -347,49 +550,138 @@ class ScreendroidDesktopApp(ctk.CTk):
             border_width=2,
             corner_radius=18,
         )
-        self._hero.pack(fill="x", pady=(0, 14))
+        self._hero.pack(fill="x", pady=(0, 12))
 
         self._guide_lbl = ctk.CTkLabel(
             self._hero,
-            text="Conecta tu tablet por cable USB y pulsa Conectar.",
+            text="Elige tu dispositivo Android y pulsa Conectar.",
             font=(FONT_UI, 12),
             text_color=C_CYAN_TEXT,
             anchor="w",
         )
-        self._guide_lbl.pack(fill="x", padx=16, pady=(12, 8))
+        self._guide_lbl.pack(fill="x", padx=16, pady=(11, 8))
 
         tiles = ctk.CTkFrame(self._hero, fg_color="transparent")
-        tiles.pack(fill="x", padx=14, pady=(0, 10))
-        tiles.grid_columnconfigure((0, 1, 2), weight=1, uniform="tile")
+        tiles.pack(fill="x", padx=14, pady=(0, 9))
+        tiles.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="tile")
 
         self._fps_val, self._fps_sub = self._make_kpi_tile(tiles, 0, "FPS", "--", "Objetivo 60", C_CYAN)
         self._res_val, self._res_sub = self._make_kpi_tile(tiles, 1, "RESOLUCIÓN", "--", "Sin señal", C_TEXT)
         self._mbps_val, self._mbps_sub = self._make_kpi_tile(tiles, 2, "MBPS", "--", "Velocidad", C_GREEN)
+        self._lat_val, self._lat_sub = self._make_kpi_tile(tiles, 3, "LATENCIA", "--", "USB / red", C_CYAN)
 
         wave_wrap = ctk.CTkFrame(self._hero, fg_color="#06141E", corner_radius=10)
-        wave_wrap.pack(fill="x", padx=14, pady=(0, 12))
-        self._wave = MiniFpsWave(wave_wrap, height=34)
+        wave_wrap.pack(fill="x", padx=14, pady=(0, 11))
+        self._wave = MiniFpsWave(wave_wrap, height=36)
         self._wave.pack(fill="x", padx=6, pady=4)
 
-        # ---- 3. Main Big Connect / Stop Button ----
+        # ---- 3. Main Action Row: Conectar/Detener + Reiniciar búfer [B] ----
+        action_row = ctk.CTkFrame(root, fg_color="transparent")
+        action_row.pack(fill="x", pady=(0, 12))
+        action_row.grid_columnconfigure(0, weight=1)
+        action_row.grid_columnconfigure(1, weight=0)
+
         self._main_btn = ctk.CTkButton(
-            root,
+            action_row,
             text="▶   Conectar tablet",
             font=(FONT_UI, 15, "bold"),
-            height=48,
+            height=46,
             corner_radius=14,
             fg_color=C_CYAN,
             hover_color=C_CYAN_HOVER,
             text_color=C_DARK_TEXT,
             command=self.toggle_streaming,
         )
-        self._main_btn.pack(fill="x", pady=(0, 14))
+        self._main_btn.grid(row=0, column=0, sticky="ew", padx=(0, 8))
 
-        # ---- 4. Screen / Monitor Selector ----
+        self._flush_btn = ctk.CTkButton(
+            action_row,
+            text="↺  Reiniciar búfer",
+            font=(FONT_UI, 12, "bold"),
+            width=162,
+            height=46,
+            corner_radius=14,
+            fg_color=C_CARD_INNER,
+            hover_color="#1A3548",
+            border_color=C_BORDER,
+            border_width=1,
+            text_color=C_MUTED,
+            state="disabled",
+            command=self._action_reset_buffer,
+        )
+        self._flush_btn.grid(row=0, column=1, sticky="e")
+
+        # ---- 4. Isolated Android Device Selector (Always visible) ----
+        dev_card = ctk.CTkFrame(
+            root, fg_color=C_CARD, border_color=C_BORDER, border_width=1, corner_radius=16
+        )
+        dev_card.pack(fill="x", pady=(0, 11))
+
+        dev_hdr = ctk.CTkFrame(dev_card, fg_color="transparent")
+        dev_hdr.pack(fill="x", padx=14, pady=(10, 6))
+
+        dev_title_wrap = ctk.CTkFrame(dev_hdr, fg_color="transparent")
+        dev_title_wrap.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(
+            dev_title_wrap,
+            text="Dispositivo Android",
+            font=(FONT_UI, 12, "bold"),
+            text_color=C_TEXT,
+        ).pack(side="left")
+
+        self._dev_badge = ctk.CTkLabel(
+            dev_title_wrap,
+            text="Buscando USB...",
+            font=(FONT_UI, 10, "bold"),
+            text_color=C_MUTED,
+            fg_color=C_CARD_INNER,
+            corner_radius=6,
+            height=20,
+            padx=8,
+        )
+        self._dev_badge.pack(side="left", padx=(8, 0))
+
+        self._dev_scan_btn = ctk.CTkButton(
+            dev_hdr,
+            text="↻ Detectar",
+            font=(FONT_UI, 11),
+            width=94,
+            height=26,
+            corner_radius=8,
+            fg_color=C_CARD_INNER,
+            hover_color="#1E3247",
+            text_color=C_CYAN_TEXT,
+            command=lambda: self._trigger_adb_scan_async(initial_scan=False),
+        )
+        self._dev_scan_btn.pack(side="right")
+
+        dev_body = ctk.CTkFrame(dev_card, fg_color="transparent")
+        dev_body.pack(fill="x", padx=12, pady=(0, 10))
+        self._dev_menu = ctk.CTkOptionMenu(
+            dev_body,
+            values=[_NO_DEVICES_LABEL],
+            font=(FONT_UI, 12),
+            dropdown_font=(FONT_UI, 11),
+            height=34,
+            corner_radius=10,
+            fg_color=C_CARD_INNER,
+            button_color="#183246",
+            button_hover_color="#224762",
+            dropdown_fg_color=C_CARD,
+            dropdown_hover_color=C_CYAN_SOFT,
+            dropdown_text_color=C_TEXT,
+            text_color=C_TEXT,
+            anchor="w",
+            command=self._action_select_device,
+        )
+        self._dev_menu.set(_NO_DEVICES_LABEL)
+        self._dev_menu.pack(fill="x")
+
+        # ---- 5. Screen / Monitor Selector ----
         mon_card = ctk.CTkFrame(
             root, fg_color=C_CARD, border_color=C_BORDER, border_width=1, corner_radius=16
         )
-        mon_card.pack(fill="x", pady=(0, 12))
+        mon_card.pack(fill="x", pady=(0, 11))
 
         mon_hdr = ctk.CTkFrame(mon_card, fg_color="transparent")
         mon_hdr.pack(fill="x", padx=14, pady=(10, 6))
@@ -400,7 +692,7 @@ class ScreendroidDesktopApp(ctk.CTk):
             mon_hdr,
             text="↻ Actualizar",
             font=(FONT_UI, 11),
-            width=92,
+            width=94,
             height=26,
             corner_radius=8,
             fg_color=C_CARD_INNER,
@@ -410,9 +702,9 @@ class ScreendroidDesktopApp(ctk.CTk):
         ).pack(side="right")
 
         self._mon_row = ctk.CTkFrame(mon_card, fg_color="transparent")
-        self._mon_row.pack(fill="x", padx=12, pady=(0, 12))
+        self._mon_row.pack(fill="x", padx=12, pady=(0, 11))
 
-        # ---- 5. Quick Friendly Controls (2x2) ----
+        # ---- 6. Quick Friendly Controls (2x2) ----
         ctrl_card = ctk.CTkFrame(
             root, fg_color=C_CARD, border_color=C_BORDER, border_width=1, corner_radius=16
         )
@@ -423,21 +715,25 @@ class ScreendroidDesktopApp(ctk.CTk):
         grid.grid_columnconfigure((0, 1), weight=1, uniform="ctrl")
 
         # Audio switch tile
-        a_tile = ctk.CTkFrame(grid, fg_color=C_CARD_INNER, corner_radius=12)
+        a_tile = ctk.CTkFrame(grid, fg_color=C_CARD_INNER, corner_radius=12, height=60)
         a_tile.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
+        a_tile.grid_columnconfigure(0, weight=1)
+        a_tile.grid_rowconfigure(0, weight=1)
         a_left = ctk.CTkFrame(a_tile, fg_color="transparent")
-        a_left.pack(side="left", fill="both", expand=True, padx=(12, 4), pady=10)
+        a_left.grid(row=0, column=0, sticky="w", padx=(12, 6), pady=9)
         ctk.CTkLabel(
             a_left, text="Sonido del PC", font=(FONT_UI, 12, "bold"), text_color=C_TEXT, anchor="w"
-        ).pack(fill="x")
+        ).pack(anchor="w")
         self._audio_sub = ctk.CTkLabel(
             a_left, text="Se escucha en la tablet", font=(FONT_UI, 10), text_color=C_MUTED, anchor="w"
         )
-        self._audio_sub.pack(fill="x")
+        self._audio_sub.pack(anchor="w")
         self._audio_sw = ctk.CTkSwitch(
             a_tile,
             text="",
             width=44,
+            switch_width=40,
+            switch_height=22,
             variable=self._audio_var,
             progress_color=C_GREEN,
             button_color="#FFFFFF",
@@ -445,24 +741,28 @@ class ScreendroidDesktopApp(ctk.CTk):
             fg_color="#25384B",
             command=self._action_toggle_audio,
         )
-        self._audio_sw.pack(side="right", padx=(0, 10))
+        self._audio_sw.grid(row=0, column=1, sticky="e", padx=(0, 10), pady=9)
 
         # Windows volume sync switch tile
-        v_tile = ctk.CTkFrame(grid, fg_color=C_CARD_INNER, corner_radius=12)
+        v_tile = ctk.CTkFrame(grid, fg_color=C_CARD_INNER, corner_radius=12, height=60)
         v_tile.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 8))
+        v_tile.grid_columnconfigure(0, weight=1)
+        v_tile.grid_rowconfigure(0, weight=1)
         v_left = ctk.CTkFrame(v_tile, fg_color="transparent")
-        v_left.pack(side="left", fill="both", expand=True, padx=(12, 4), pady=10)
+        v_left.grid(row=0, column=0, sticky="w", padx=(12, 6), pady=9)
         ctk.CTkLabel(
             v_left, text="Volumen Windows", font=(FONT_UI, 12, "bold"), text_color=C_TEXT, anchor="w"
-        ).pack(fill="x")
+        ).pack(anchor="w")
         self._vol_sub = ctk.CTkLabel(
             v_left, text="Sincronizado con el PC", font=(FONT_UI, 10), text_color=C_MUTED, anchor="w"
         )
-        self._vol_sub.pack(fill="x")
+        self._vol_sub.pack(anchor="w")
         self._vol_sw = ctk.CTkSwitch(
             v_tile,
             text="",
             width=44,
+            switch_width=40,
+            switch_height=22,
             variable=self._win_vol_var,
             progress_color=C_CYAN,
             button_color="#FFFFFF",
@@ -470,7 +770,7 @@ class ScreendroidDesktopApp(ctk.CTk):
             fg_color="#25384B",
             command=self._action_toggle_win_vol,
         )
-        self._vol_sw.pack(side="right", padx=(0, 10))
+        self._vol_sw.grid(row=0, column=1, sticky="e", padx=(0, 10), pady=9)
 
         # FPS selector tile
         f_tile = ctk.CTkFrame(grid, fg_color=C_CARD_INNER, corner_radius=12)
@@ -521,7 +821,7 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._codec_seg.pack(fill="x", padx=10, pady=(0, 10))
         self._style_segmented_text(self._codec_seg, "Rápido")
 
-        # ---- 6. Subtle Footer + Hidden Advanced Options ----
+        # ---- 7. Subtle Footer + Collapsible Advanced Options ----
         footer = ctk.CTkFrame(root, fg_color="transparent")
         footer.pack(fill="x", pady=(2, 0))
 
@@ -539,11 +839,12 @@ class ScreendroidDesktopApp(ctk.CTk):
         )
         self._adv_btn.pack(side="left")
 
+        self._footer_default_text = "Interfaz Windows Beta (estable) · KorCore Sym"
         self._mic_lbl = ctk.CTkLabel(
             footer,
-            text="KorCore Sym · GPLv3",
+            text=self._footer_default_text,
             font=(FONT_UI, 10),
-            text_color="#4D667A",
+            text_color="#537086",
         )
         self._mic_lbl.pack(side="right")
 
@@ -577,7 +878,7 @@ class ScreendroidDesktopApp(ctk.CTk):
         ctk.CTkLabel(self._net_row, text="IP Tablet:", font=(FONT_UI, 11), text_color=C_MUTED).pack(
             side="left", padx=(0, 6)
         )
-        ctk.CTkEntry(
+        self._ip_entry = ctk.CTkEntry(
             self._net_row,
             textvariable=self._ip_var,
             width=155,
@@ -586,11 +887,12 @@ class ScreendroidDesktopApp(ctk.CTk):
             fg_color="#0A131D",
             border_color=C_BORDER,
             font=(FONT_MONO, 11),
-        ).pack(side="left", padx=(0, 12))
+        )
+        self._ip_entry.pack(side="left", padx=(0, 12))
         ctk.CTkLabel(self._net_row, text="Puerto:", font=(FONT_UI, 11), text_color=C_MUTED).pack(
             side="left", padx=(0, 6)
         )
-        ctk.CTkEntry(
+        self._port_entry = ctk.CTkEntry(
             self._net_row,
             textvariable=self._port_var,
             width=80,
@@ -599,7 +901,8 @@ class ScreendroidDesktopApp(ctk.CTk):
             fg_color="#0A131D",
             border_color=C_BORDER,
             font=(FONT_MONO, 11),
-        ).pack(side="left")
+        )
+        self._port_entry.pack(side="left")
 
         self._adv_row2 = ctk.CTkFrame(self._adv_panel, fg_color="transparent")
         self._adv_row2.pack(fill="x", padx=12, pady=(4, 6))
@@ -624,7 +927,7 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._q_seg.pack(side="left", fill="x", expand=True)
 
         adv_row3 = ctk.CTkFrame(self._adv_panel, fg_color="transparent")
-        adv_row3.pack(fill="x", padx=12, pady=(4, 10))
+        adv_row3.pack(fill="x", padx=12, pady=(4, 6))
         self._match_chk = ctk.CTkCheckBox(
             adv_row3,
             text="Ajustar resolución de Pantalla 2",
@@ -644,7 +947,7 @@ class ScreendroidDesktopApp(ctk.CTk):
             text="Ver historial técnico",
             font=(FONT_UI, 11),
             height=26,
-            width=136,
+            width=138,
             corner_radius=8,
             fg_color=C_CARD_INNER,
             hover_color="#1E3247",
@@ -652,22 +955,30 @@ class ScreendroidDesktopApp(ctk.CTk):
             command=self._open_log_dialog,
         ).pack(side="right")
 
+        ctk.CTkLabel(
+            self._adv_panel,
+            text="Atajos: 1–9 pantalla · A sonido · W volumen · C video · F FPS · B búfer · R actualizar",
+            font=(FONT_UI, 10),
+            text_color="#4E6B82",
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(0, 9))
+
     def _make_kpi_tile(self, parent, col: int, title: str, value: str, sub: str, color: str):
         tile = ctk.CTkFrame(parent, fg_color=C_HERO_TILE, corner_radius=14)
-        padx = (0, 6) if col == 0 else ((6, 0) if col == 2 else (3, 3))
+        padx = (0, 4) if col == 0 else ((4, 0) if col == 3 else (2, 2))
         tile.grid(row=0, column=col, sticky="nsew", padx=padx)
 
         ctk.CTkLabel(
             tile, text=title, font=(FONT_UI, 10, "bold"), text_color="#6EA0B6"
-        ).pack(pady=(10, 0))
+        ).pack(pady=(9, 0))
         val_lbl = ctk.CTkLabel(
-            tile, text=value, font=(FONT_NUM, 28, "bold"), text_color=color
+            tile, text=value, font=(FONT_NUM, 22, "bold"), text_color=color
         )
         val_lbl.pack(pady=(2, 0))
         sub_lbl = ctk.CTkLabel(
             tile, text=sub, font=(FONT_UI, 10), text_color=C_MUTED
         )
-        sub_lbl.pack(pady=(0, 10))
+        sub_lbl.pack(pady=(0, 9))
         return val_lbl, sub_lbl
 
     def _style_segmented_text(self, seg: ctk.CTkSegmentedButton, selected_value: str):
@@ -678,7 +989,178 @@ class ScreendroidDesktopApp(ctk.CTk):
         except Exception:
             pass
 
-    # ---- Monitor buttons ----
+    # ---- Discrete Keyboard Shortcuts (1-9, A, W, C, F, B, R) ----
+    def _bind_shortcuts(self):
+        self.bind("<KeyPress>", self._on_key_press)
+        self.bind("<Control-q>", lambda _e: self._on_close())
+
+    def _is_typing_in_entry(self) -> bool:
+        try:
+            focused = self.focus_get()
+            if focused is None:
+                return False
+            cls = focused.winfo_class()
+            return cls in ("Entry", "Text", "TEntry")
+        except Exception:
+            return False
+
+    def _on_key_press(self, event):
+        if self._closing or self._is_typing_in_entry():
+            return
+        ch = (event.char or "").lower()
+        if not ch:
+            return
+        if ch.isdigit() and ch != "0":
+            idx = int(ch)
+            if 1 <= idx <= len(self._monitors):
+                self._action_select_monitor(idx)
+        elif ch == "a":
+            self._audio_var.set(not self._audio_var.get())
+            self._action_toggle_audio()
+        elif ch == "w":
+            self._win_vol_var.set(not self._win_vol_var.get())
+            self._action_toggle_win_vol()
+        elif ch == "c":
+            nxt = "Compacto" if self._codec_name != "H264" else "Rápido"
+            self._codec_seg.set(nxt)
+            self._action_codec_seg(nxt)
+        elif ch == "f":
+            nxt = "90" if self._target_fps < 85 else ("120" if self._target_fps < 115 else "60")
+            self._fps_seg.set(nxt)
+            self._action_fps_seg(nxt)
+        elif ch == "b":
+            self._action_reset_buffer()
+        elif ch == "r":
+            self._action_rescan()
+
+    # ---- Isolated ADB Device Scanning & Selection ----
+    def _trigger_adb_scan_async(self, initial_scan: bool = False):
+        if self._closing or self._dev_scan_inflight:
+            return
+        self._dev_scan_inflight = True
+
+        def _worker():
+            try:
+                devices = host.scan_adb_devices(timeout=3.5)
+            except Exception:
+                devices = []
+            finally:
+                self._push_event("adb_devices", {"devices": devices, "initial": initial_scan})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _periodic_device_scan(self):
+        if self._closing:
+            return
+        if not self._running and not self._dev_scan_inflight:
+            self._trigger_adb_scan_async(initial_scan=False)
+        if not self._closing:
+            self.after(3000, self._periodic_device_scan)
+
+    def _apply_adb_devices(self, devices: list, initial_scan: bool):
+        self._dev_scan_inflight = False
+        self._adb_devices = list(devices or [])
+        self._dev_label_to_serial = {}
+
+        if not self._adb_devices:
+            self._dev_menu.configure(values=[_NO_DEVICES_LABEL])
+            self._dev_menu.set(_NO_DEVICES_LABEL)
+            if not self._running:
+                self._selected_serial = None
+            self._dev_badge.configure(text="Sin USB", text_color=C_MUTED, fg_color=C_CARD_INNER)
+            if initial_scan and self._initial_autostart_pending:
+                self._initial_autostart_pending = False
+                self.start_streaming()
+            return
+
+        labels = []
+        for d in self._adb_devices:
+            lbl = f"{d['model']} · {d['serial']}  [{d['status_label']}]"
+            # Avoid accidental duplicate strings in option menu
+            if lbl in self._dev_label_to_serial:
+                lbl = f"{d['model']} · {d['serial']} ({d.get('transport_id', '')})  [{d['status_label']}]"
+            self._dev_label_to_serial[lbl] = d["serial"]
+            labels.append(lbl)
+
+        self._dev_menu.configure(values=labels)
+
+        # Keep current pinned serial strictly if present; do NOT switch silently to another device!
+        current_match = next(
+            (d for d in self._adb_devices if d["serial"] == self._selected_serial),
+            None,
+        )
+        if current_match is None and not self._running:
+            ready_devs = [d for d in self._adb_devices if d.get("ready")]
+            if len(ready_devs) == 1:
+                # Exactly one ready device: isolate onto it without touching unauthorized phones
+                current_match = ready_devs[0]
+                self._selected_serial = current_match["serial"]
+            elif len(self._adb_devices) == 1:
+                current_match = self._adb_devices[0]
+                self._selected_serial = current_match["serial"]
+            else:
+                # Multiple devices (0 ready or 2+ ready): let user pick explicitly!
+                self._selected_serial = None
+
+        if current_match is not None:
+            chosen_lbl = next(
+                (lbl for lbl, ser in self._dev_label_to_serial.items() if ser == current_match["serial"]),
+                labels[0],
+            )
+            self._dev_menu.set(chosen_lbl)
+            self._update_device_badge(current_match)
+        else:
+            prompt_lbl = f"Elige 1 de {len(self._adb_devices)} dispositivos detectados..."
+            self._dev_menu.configure(values=[prompt_lbl] + labels)
+            self._dev_menu.set(prompt_lbl)
+            self._dev_badge.configure(
+                text=f"{len(self._adb_devices)} equipos", text_color=C_AMBER, fg_color=C_AMBER_SOFT
+            )
+            if not self._running:
+                self._guide_lbl.configure(
+                    text="Varios Android detectados: elige en el selector cuál tablet usar y pulsa Conectar.",
+                    text_color=C_AMBER,
+                )
+
+        if initial_scan and self._initial_autostart_pending:
+            self._initial_autostart_pending = False
+            # Auto-start immediately if we isolated 1 device cleanly; pause gracefully if ambiguous (2+ ready)
+            if self._selected_serial is not None:
+                self.after(150, self.start_streaming)
+
+    def _update_device_badge(self, dev: dict):
+        st = (dev or {}).get("state", "")
+        if st == "device":
+            self._dev_badge.configure(text="Aislado · Listo", text_color=C_GREEN, fg_color=C_GREEN_SOFT)
+        elif st == "unauthorized":
+            self._dev_badge.configure(text="Autorizar USB", text_color=C_AMBER, fg_color=C_AMBER_SOFT)
+        elif st == "offline":
+            self._dev_badge.configure(text="Sin respuesta", text_color=C_RED, fg_color="#3A121D")
+        else:
+            self._dev_badge.configure(
+                text=dev.get("status_label", "Desconocido"), text_color=C_MUTED, fg_color=C_CARD_INNER
+            )
+
+    def _action_select_device(self, label: str):
+        serial = self._dev_label_to_serial.get(label)
+        if not serial:
+            return
+        self._selected_serial = serial
+        dev = next((d for d in self._adb_devices if d["serial"] == serial), None)
+        if dev is not None:
+            self._update_device_badge(dev)
+            if dev.get("ready"):
+                self._guide_lbl.configure(
+                    text=f"Equipo seleccionado: {dev['model']} ({serial}). Pulsa Conectar tablet.",
+                    text_color=C_CYAN_TEXT,
+                )
+            elif dev.get("state") == "unauthorized":
+                self._guide_lbl.configure(
+                    text=f"Acepta 'Permitir depuración USB' en {dev['model']} ({serial}) y pulsa Conectar.",
+                    text_color=C_AMBER,
+                )
+
+    # ---- Monitor buttons (auto 2-col grid for 3+ screens) ----
     def _refresh_monitors(self, initial: bool = False):
         found = host.detect_monitors_summary()
         if found:
@@ -698,9 +1180,16 @@ class ScreendroidDesktopApp(ctk.CTk):
         count = len(self._monitors)
         if count == 0:
             return
-        for col, m in enumerate(self._monitors):
+
+        cols = 1 if count == 1 else 2
+        for c in range(2):
+            self._mon_row.grid_columnconfigure(c, weight=(1 if c < cols else 0), uniform=("mon" if c < cols else ""))
+
+        rows = (count + cols - 1) // cols
+        for i, m in enumerate(self._monitors):
             idx = m["index"]
-            self._mon_row.grid_columnconfigure(col, weight=1, uniform="mon")
+            r = i // cols
+            c = i % cols
             active = (idx == self._selected_monitor)
             role = "Principal" if m["role"] == "Principal" else "Secundaria"
             label = f"Pantalla {idx}  ·  {role}\n{m['width']} × {m['height']}"
@@ -708,18 +1197,25 @@ class ScreendroidDesktopApp(ctk.CTk):
                 self._mon_row,
                 text=label,
                 font=(FONT_UI, 12, "bold" if active else "normal"),
-                height=52,
+                height=48,
                 corner_radius=12,
                 fg_color=C_CYAN_SOFT if active else C_CARD_INNER,
                 hover_color="#114C61" if active else "#1B2E42",
                 border_color=C_CYAN if active else C_BORDER,
                 border_width=2 if active else 1,
                 text_color=C_CYAN if active else C_TEXT,
-                command=lambda i=idx: self._action_select_monitor(i),
+                command=lambda n=idx: self._action_select_monitor(n),
             )
-            pad_l = 0 if col == 0 else 5
-            pad_r = 0 if col == count - 1 else 5
-            btn.grid(row=0, column=col, sticky="ew", padx=(pad_l, pad_r))
+            pad_l = 0 if c == 0 else 5
+            pad_r = 0 if (c == cols - 1) else 5
+            pad_b = 0 if (r == rows - 1) else 8
+            colspan = 2 if (cols == 2 and i == count - 1 and c == 0) else 1
+            if colspan == 2:
+                pad_r = 0
+            btn.grid(row=r, column=c, columnspan=colspan, sticky="ew", padx=(pad_l, pad_r), pady=(0, pad_b))
+
+        if self._has_centered:
+            self._fit_window_to_content(center=False)
 
     # ---- Streaming lifecycle ----
     def toggle_streaming(self):
@@ -728,15 +1224,49 @@ class ScreendroidDesktopApp(ctk.CTk):
         else:
             self.start_streaming()
 
+    def _set_connection_controls_enabled(self, enabled: bool):
+        st = "normal" if enabled else "disabled"
+        self._mode_seg.configure(state=st)
+        self._match_chk.configure(state=st)
+        self._ip_entry.configure(state=st)
+        self._port_entry.configure(state=st)
+        self._dev_menu.configure(state=st)
+        self._dev_scan_btn.configure(state=st)
+
+    def _set_flush_enabled(self, enabled: bool):
+        if enabled:
+            self._flush_btn.configure(
+                state="normal",
+                fg_color="#112938",
+                hover_color="#183C52",
+                border_color=C_CYAN,
+                text_color=C_CYAN_TEXT,
+            )
+        else:
+            self._flush_btn.configure(
+                state="disabled",
+                fg_color=C_CARD_INNER,
+                hover_color=C_CARD_INNER,
+                border_color=C_BORDER,
+                text_color=C_MUTED,
+            )
+
     def start_streaming(self):
-        if self._running:
+        if self._running or self._closing:
             return
+        if self._mode == "adb" and len(self._adb_devices) > 1 and not self._selected_serial:
+            self._guide_lbl.configure(
+                text="Selecciona tu dispositivo Android específico arriba antes de conectar.",
+                text_color=C_AMBER,
+            )
+            return
+
         try:
             port = int(self._port_var.get().strip() or "27183")
             if not (1 <= port <= 65535):
                 raise ValueError
         except ValueError:
-            self._guide_lbl.configure(text="El puerto debe ser un numero entre 1 y 65535.", text_color=C_RED)
+            self._guide_lbl.configure(text="El puerto debe ser un número entre 1 y 65535.", text_color=C_RED)
             return
 
         ip = self._ip_var.get().strip() or "127.0.0.1"
@@ -748,6 +1278,8 @@ class ScreendroidDesktopApp(ctk.CTk):
             "--fps", str(self._target_fps),
             "--codec", "h264" if self._codec_name == "H264" else "auto",
         ]
+        if self._selected_serial:
+            cli.extend(["--serial", self._selected_serial])
         if self._preset_120:
             cli.append("--preset-120")
         if self._quality_override is not None:
@@ -767,13 +1299,16 @@ class ScreendroidDesktopApp(ctk.CTk):
             initial_fps=self._target_fps,
             telemetry_callback=self._push_event,
             initial_quality=self._quality_override,
+            target_serial=self._selected_serial,
         )
         self._running = True
+        self._bound_adb = None
+        self._last_banner_monitor = -1
         self._set_status("waiting", _humanize_wait_message("", self._mode))
         self._wave.clear(self._target_fps)
         self._sync_main_button()
-        self._mode_seg.configure(state="disabled")
-        self._match_chk.configure(state="disabled")
+        self._set_connection_controls_enabled(False)
+        self._set_flush_enabled(False)
 
         def _run():
             try:
@@ -792,13 +1327,14 @@ class ScreendroidDesktopApp(ctk.CTk):
         if self._state is not None:
             self._state.stop_requested = True
         self._main_btn.configure(text="Deteniendo...", state="disabled")
-        self._guide_lbl.configure(text="Desconectando y restaurando tu pantalla...", text_color=C_AMBER)
+        self._set_flush_enabled(False)
+        self._guide_lbl.configure(text="Limpiando túnel USB y restaurando tu pantalla...", text_color=C_AMBER)
 
     def _push_event(self, ev_type: str, data: dict):
         try:
             self._events.put_nowait((ev_type, data))
         except queue.Full:
-            if ev_type == "stats":
+            if ev_type in ("stats", "latency"):
                 return
             try:
                 self._events.get_nowait()
@@ -807,7 +1343,9 @@ class ScreendroidDesktopApp(ctk.CTk):
                 pass
 
     def _poll_events(self):
-        for _ in range(30):
+        if self._closing:
+            return
+        for _ in range(36):
             try:
                 ev_type, data = self._events.get_nowait()
             except queue.Empty:
@@ -816,8 +1354,34 @@ class ScreendroidDesktopApp(ctk.CTk):
         if not self._closing:
             self.after(90, self._poll_events)
 
+    def _format_res_subtitle(self, mon: int, stream_w: int, stream_h: int) -> str:
+        tw, th = self._tablet_size
+        if tw > 0 and th > 0 and (tw != stream_w or th != stream_h):
+            return f"Pantalla {mon} · {tw}×{th}"
+        return f"Pantalla {mon}"
+
+    def _apply_latency_tile(self, latency_ms, dropped: int = 0):
+        self._last_latency_ms = latency_ms
+        val_txt, sub_txt, col = _format_latency_badge(latency_ms, dropped=dropped)
+        self._lat_val.configure(text=val_txt, text_color=col)
+        self._lat_sub.configure(text=sub_txt)
+
     def _handle_event(self, ev_type: str, data: dict):
-        if ev_type == "stats":
+        if ev_type == "adb_devices":
+            self._apply_adb_devices(data.get("devices", []), bool(data.get("initial", False)))
+
+        elif ev_type == "adb_bound":
+            ser = data.get("serial")
+            port = int(data.get("port", 27183))
+            adb_bin = data.get("adb_bin")
+            if ser:
+                self._selected_serial = ser
+                self._bound_adb = (adb_bin, ser, port)
+
+        elif ev_type == "latency":
+            self._apply_latency_tile(data.get("latency_ms"), dropped=self._last_dropped)
+
+        elif ev_type == "stats":
             fps = float(data.get("fps", 0.0))
             mbps = float(data.get("mbps", 0.0))
             w = int(data.get("width", 0))
@@ -825,15 +1389,19 @@ class ScreendroidDesktopApp(ctk.CTk):
             mon = int(data.get("monitor", self._active_monitor))
             target = int(data.get("target_fps", self._target_fps))
             codec = data.get("codec", self._codec_name)
+            dropped = int(data.get("dropped", 0))
+            self._last_dropped = dropped
 
             self._active_monitor = mon
             fps_col = C_GREEN if fps >= target * 0.85 else (C_CYAN if fps >= target * 0.6 else C_AMBER)
             self._fps_val.configure(text=f"{fps:.1f}", text_color=fps_col)
             self._fps_sub.configure(text=f"Objetivo {target}")
             self._res_val.configure(text=f"{w}×{h}")
-            self._res_sub.configure(text=f"Pantalla {mon}")
+            self._res_sub.configure(text=self._format_res_subtitle(mon, w, h))
             self._mbps_val.configure(text=f"{mbps:.1f}")
             self._mbps_sub.configure(text="Compacto" if codec == "H264" else "Rápido")
+            if "latency_ms" in data:
+                self._apply_latency_tile(data.get("latency_ms"), dropped=dropped)
             self._wave.push(fps, target)
 
             if codec != self._codec_name:
@@ -841,8 +1409,39 @@ class ScreendroidDesktopApp(ctk.CTk):
                 lbl = "Compacto" if codec == "H264" else "Rápido"
                 self._codec_seg.set(lbl)
                 self._style_segmented_text(self._codec_seg, lbl)
-            if self._status_code != "live":
+            if self._status_code != "live" or self._last_banner_monitor != mon:
+                self._last_banner_monitor = mon
                 self._set_status("live", f"Transmitiendo Pantalla {mon} en tu tablet.")
+            self._set_flush_enabled(True)
+
+        elif ev_type == "buffer_reset":
+            codec = data.get("codec", self._codec_name)
+            flushed = int(data.get("flushed", 0))
+            extra = f" ({flushed} en cola)" if flushed > 0 else ""
+            self._guide_lbl.configure(
+                text=f"Búfer {codec} reiniciado{extra}. Sincronizando imagen fresca...",
+                text_color=C_GREEN,
+            )
+
+        elif ev_type == "pipeline":
+            w = int(data.get("width", 0))
+            h = int(data.get("height", 0))
+            mon = int(data.get("monitor", self._active_monitor))
+            target = int(data.get("target_fps", self._target_fps))
+            codec = data.get("codec", self._codec_name)
+            self._active_monitor = mon
+            self._target_fps = target
+            self._codec_name = codec
+            if w > 0 and h > 0:
+                self._res_val.configure(text=f"{w}×{h}")
+                self._res_sub.configure(text=self._format_res_subtitle(mon, w, h))
+            self._fps_sub.configure(text=f"Objetivo {target}")
+            lbl = "Compacto" if codec == "H264" else "Rápido"
+            self._codec_seg.set(lbl)
+            self._style_segmented_text(self._codec_seg, lbl)
+            if str(target) in ("60", "90", "120"):
+                self._fps_seg.set(str(target))
+                self._style_segmented_text(self._fps_seg, str(target))
 
         elif ev_type == "monitors":
             self._monitors = data.get("monitors", [])
@@ -862,12 +1461,14 @@ class ScreendroidDesktopApp(ctk.CTk):
                 short = short[:23] + "…"
             self._audio_var.set(local_on)
             self._win_vol_var.set(win_sync)
-            self._audio_sub.configure(text=(short if audio_on and short else ("Se escucha en la tablet" if audio_on else "Silenciado")))
+            self._audio_sub.configure(
+                text=(short if audio_on and short else ("Se escucha en la tablet" if audio_on else "Silenciado"))
+            )
             self._vol_sub.configure(text="Sincronizado con el PC" if win_sync else "Volumen fijo al 100%")
             if mic_on:
                 self._mic_lbl.configure(text="● Micrófono de tablet activo", text_color=C_GREEN)
             else:
-                self._mic_lbl.configure(text="KorCore Sym · GPLv3", text_color="#4D667A")
+                self._mic_lbl.configure(text=self._footer_default_text, text_color="#537086")
 
         elif ev_type == "target_fps":
             fps = int(data.get("target_fps", self._target_fps))
@@ -893,12 +1494,18 @@ class ScreendroidDesktopApp(ctk.CTk):
             st = data.get("state", "waiting")
             raw_msg = str(data.get("message", ""))
             if st == "waiting":
+                self._last_banner_monitor = -1
                 self._reset_tiles()
+                self._set_flush_enabled(False)
                 self._set_status("waiting", _humanize_wait_message(raw_msg, self._mode))
             elif st == "connected":
-                self._set_status("live", "Tablet conectada. Iniciando imagen...")
+                self._last_banner_monitor = -1
+                self._set_status("connecting", "Dispositivo conectado. Iniciando imagen...")
+                self._set_flush_enabled(True)
             elif st == "stopped":
+                self._last_banner_monitor = -1
                 self._reset_tiles()
+                self._set_flush_enabled(False)
                 self._set_status("idle", "Desconectado. Pulsa Conectar cuando quieras volver.")
 
         elif ev_type == "error":
@@ -910,19 +1517,24 @@ class ScreendroidDesktopApp(ctk.CTk):
         elif ev_type == "worker_exit":
             self._running = False
             self._state = None
+            self._bound_adb = None
+            self._last_banner_monitor = -1
             self._reset_tiles()
+            self._set_flush_enabled(False)
             self._set_status("idle", "Desconectado. Pulsa Conectar tablet para iniciar.")
             self._sync_main_button()
-            self._mode_seg.configure(state="normal")
-            self._match_chk.configure(state="normal")
+            self._set_connection_controls_enabled(True)
+            self._trigger_adb_scan_async(initial_scan=False)
 
     def _reset_tiles(self):
+        self._last_dropped = 0
         self._fps_val.configure(text="--", text_color=C_CYAN)
         self._fps_sub.configure(text=f"Objetivo {self._target_fps}")
         self._res_val.configure(text="--")
         self._res_sub.configure(text="Sin señal")
         self._mbps_val.configure(text="--")
         self._mbps_sub.configure(text="Velocidad")
+        self._apply_latency_tile(None)
         self._wave.clear(self._target_fps)
 
     def _set_status(self, code: str, message: str):
@@ -931,6 +1543,12 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._status_pill.configure(fg_color=C_GREEN_SOFT, border_color=C_GREEN)
             self._status_dot.configure(text_color=C_GREEN)
             self._status_text.configure(text="Conectado", text_color=C_GREEN)
+            self._hero.configure(border_color=C_CYAN)
+            self._guide_lbl.configure(text=message, text_color=C_CYAN_TEXT)
+        elif code == "connecting":
+            self._status_pill.configure(fg_color=C_CYAN_SOFT, border_color=C_CYAN)
+            self._status_dot.configure(text_color=C_CYAN)
+            self._status_text.configure(text="Iniciando...", text_color=C_CYAN)
             self._hero.configure(border_color=C_CYAN)
             self._guide_lbl.configure(text=message, text_color=C_CYAN_TEXT)
         elif code == "waiting":
@@ -947,13 +1565,16 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._guide_lbl.configure(text=message, text_color=C_MUTED)
 
     def _tick_pulse(self):
+        if self._closing:
+            return
         self._pulse = not self._pulse
         if self._status_code == "live":
             self._status_dot.configure(text_color=C_GREEN if self._pulse else "#0D6A42")
+        elif self._status_code == "connecting":
+            self._status_dot.configure(text_color=C_CYAN if self._pulse else "#0E6B7D")
         elif self._status_code == "waiting":
             self._status_dot.configure(text_color=C_AMBER if self._pulse else "#75520F")
-        if not self._closing:
-            self.after(700, self._tick_pulse)
+        self.after(700, self._tick_pulse)
 
     def _sync_main_button(self):
         if self._running:
@@ -974,11 +1595,22 @@ class ScreendroidDesktopApp(ctk.CTk):
             )
 
     # ---- User Actions ----
+    def _action_reset_buffer(self):
+        if self._state is None or not self._running or self._status_code not in ("live", "connecting"):
+            return
+        self._state.request_decoder_reset()
+        self._last_banner_monitor = -1
+        self._guide_lbl.configure(
+            text=f"Reiniciando búfer del decodificador ({self._codec_name})...",
+            text_color=C_CYAN_TEXT,
+        )
+
     def _action_select_monitor(self, idx: int):
         self._selected_monitor = idx
         self._active_monitor = idx
         if self._state is not None:
             self._state.set_index(idx)
+            self._last_banner_monitor = -1
             self._guide_lbl.configure(text=f"Cambiando a Pantalla {idx}...", text_color=C_CYAN_TEXT)
         self._render_monitors()
 
@@ -986,6 +1618,8 @@ class ScreendroidDesktopApp(ctk.CTk):
         if self._state is not None:
             self._state.request_rescan()
         self._refresh_monitors(initial=False)
+        if not self._running:
+            self._trigger_adb_scan_async(initial_scan=False)
 
     def _action_toggle_audio(self):
         want = self._audio_var.get()
@@ -1034,7 +1668,7 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._net_row.pack(fill="x", padx=12, pady=(0, 6), before=self._adv_row2)
         else:
             self._net_row.pack_forget()
-        self._update_window_height()
+        self._fit_window_to_content(center=False)
 
     def _action_quality_seg(self, value: str):
         q_map = {"Auto": None, "Turbo": 38, "Media": 52, "Alta": 75}
@@ -1051,14 +1685,7 @@ class ScreendroidDesktopApp(ctk.CTk):
         else:
             self._adv_btn.configure(text="▸  Opciones avanzadas", text_color=C_MUTED)
             self._adv_panel.pack_forget()
-        self._update_window_height()
-
-    def _update_window_height(self):
-        extra = 0
-        if self._adv_open:
-            extra = self.ADV_EXTRA_HEIGHT if self._mode == "tcp" else (self.ADV_EXTRA_HEIGHT - 34)
-        h = self.BASE_HEIGHT + extra
-        self.geometry(f"590x{h}")
+        self._fit_window_to_content(center=False)
 
     def _open_log_dialog(self):
         if self._log_window is not None and self._log_window.winfo_exists():
@@ -1067,6 +1694,12 @@ class ScreendroidDesktopApp(ctk.CTk):
         win = ctk.CTkToplevel(self, fg_color=C_BG)
         win.title("Historial técnico — Screendroid")
         win.geometry("620x360")
+        ico = _find_asset("screendroid.ico")
+        if ico and sys.platform == "win32":
+            try:
+                win.after(200, lambda: win.iconbitmap(ico))
+            except Exception:
+                pass
         _apply_windows_dark_titlebar(win)
         self._log_window = win
 
@@ -1089,29 +1722,77 @@ class ScreendroidDesktopApp(ctk.CTk):
             self.clipboard_append("\n".join(self._logs))
 
         def _refresh():
+            if not box.winfo_exists():
+                return
             box.configure(state="normal")
             box.delete("1.0", "end")
             box.insert("1.0", "\n".join(self._logs) if self._logs else "Sin eventos registrados.")
             box.see("end")
             box.configure(state="disabled")
 
-        ctk.CTkButton(bar, text="Copiar", width=90, height=30, fg_color=C_CYAN, text_color=C_DARK_TEXT, hover_color=C_CYAN_HOVER, command=_copy).pack(side="right", padx=(6, 0))
-        ctk.CTkButton(bar, text="Actualizar", width=95, height=30, fg_color=C_CARD_INNER, hover_color="#1E3247", command=_refresh).pack(side="right")
+        def _clear():
+            self._logs.clear()
+            _refresh()
 
-    # ---- Clean close ----
+        ctk.CTkButton(
+            bar, text="Copiar", width=90, height=30, fg_color=C_CYAN, text_color=C_DARK_TEXT,
+            hover_color=C_CYAN_HOVER, command=_copy
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            bar, text="Actualizar", width=95, height=30, fg_color=C_CARD_INNER,
+            hover_color="#1E3247", command=_refresh
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            bar, text="Limpiar", width=82, height=30, fg_color=C_CARD_INNER,
+            hover_color="#1E3247", text_color=C_MUTED, command=_clear
+        ).pack(side="left")
+
+    # ---- Clean close + adb kill-server ----
+    def _atexit_kill_adb(self):
+        if not self._adb_cleaned:
+            self._adb_cleaned = True
+            try:
+                if self._bound_adb is not None:
+                    b_adb, b_serial, b_port = self._bound_adb
+                    host.remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb)
+                host.kill_adb_server(timeout=2.5)
+            except Exception:
+                pass
+
     def _on_close(self):
         if self._closing:
             return
         self._closing = True
         if self._state is not None:
             self._state.stop_requested = True
-        self._guide_lbl.configure(text="Cerrando y restaurando tu pantalla...", text_color=C_AMBER)
+        try:
+            self._guide_lbl.configure(
+                text="Cerrando Screendroid y deteniendo servidor ADB...",
+                text_color=C_AMBER,
+            )
+            self._main_btn.configure(state="disabled")
+            self._set_flush_enabled(False)
+        except Exception:
+            pass
         self._wait_shutdown(time.monotonic() + 2.5)
 
     def _wait_shutdown(self, deadline: float):
         if self._worker is not None and self._worker.is_alive() and time.monotonic() < deadline:
-            self.after(80, lambda: self._wait_shutdown(deadline))
-            return
+            try:
+                self.after(80, lambda: self._wait_shutdown(deadline))
+                return
+            except Exception:
+                pass
+        if not self._adb_cleaned:
+            self._adb_cleaned = True
+            try:
+                if self._bound_adb is not None:
+                    b_adb, b_serial, b_port = self._bound_adb
+                    host.remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb)
+                    self._bound_adb = None
+                host.kill_adb_server(timeout=3.0)
+            except Exception:
+                pass
         sys.stdout = self._orig_stdout
         sys.stderr = self._orig_stderr
         try:
@@ -1123,16 +1804,43 @@ class ScreendroidDesktopApp(ctk.CTk):
 def _run_smoke_test(out_path: str) -> int:
     adb_bin = host.find_adb_executable()
     help_text = host.build_arg_parser().format_help()
+    human_ok = "permiso" in _humanize_wait_message("error: device unauthorized", "adb").lower() or "autoriz" in _humanize_wait_message("error: device unauthorized", "adb").lower()
+    parsed_multi = host.parse_adb_devices_output(
+        "List of devices attached\n"
+        "SERIAL_OK\tdevice product:tab model:Galaxy_Tab_S transport_id:1\n"
+        "SERIAL_BAD\tunauthorized usb:1-2 transport_id:2\n"
+    )
+    multi_ok = (
+        len(parsed_multi) == 2
+        and parsed_multi[0]["serial"] == "SERIAL_OK"
+        and parsed_multi[0]["ready"] is True
+        and parsed_multi[1]["serial"] == "SERIAL_BAD"
+        and parsed_multi[1]["ready"] is False
+    )
+    lat_ok = _format_latency_badge(8.4)[0] == "8.4 ms"
     result = {
         "ok": True,
         "version": APP_VERSION,
+        "channel": GUI_CHANNEL_LABEL,
         "ctk_version": getattr(ctk, "__version__", None),
         "tkinter_version": getattr(tk, "TkVersion", None),
         "adb_found": bool(adb_bin),
         "has_preset_120": "--preset-120" in help_text,
+        "has_serial_flag": "--serial" in help_text,
+        "humanizer_ok": human_ok,
+        "adb_parser_ok": multi_ok,
+        "latency_ok": lat_ok,
         "frozen": bool(getattr(sys, "frozen", False)),
     }
-    if not result["has_preset_120"] or not result["ctk_version"] or result["tkinter_version"] is None:
+    if (
+        not result["has_preset_120"]
+        or not result["has_serial_flag"]
+        or not result["ctk_version"]
+        or result["tkinter_version"] is None
+        or not result["humanizer_ok"]
+        or not result["adb_parser_ok"]
+        or not result["latency_ok"]
+    ):
         result["ok"] = False
     if out_path:
         with open(out_path, "w", encoding="utf-8") as fh:

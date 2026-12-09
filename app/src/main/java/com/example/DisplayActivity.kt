@@ -55,6 +55,9 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     private var lastScaleMode = ScaleMode.FIT
     private var lastCodec = CodecType.NONE
     private var lastSurfaceFormat = PixelFormat.UNKNOWN
+    private var lastBufferWidth = 0
+    private var lastBufferHeight = 0
+    private var lastBufferFromLayout = false
     private var lastAppliedTargetFps = 0
     private var lastAppliedPreferHighRefresh = false
     private var lastTwoFingerY = 0f
@@ -73,6 +76,12 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         applyHighRefreshHint(settings.targetFps, settings.preferHighRefreshDisplay)
         if (settings.keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
@@ -158,12 +167,20 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
                 suppressTouchUntilLift = true
                 return@setOnTouchListener true
             }
-            if (!sessionManager.getSettings().touchEnabled) return@setOnTouchListener false
-            val w = v.width.coerceAtLeast(1).toFloat()
-            val h = v.height.coerceAtLeast(1).toFloat()
-
-            val xNorm = (event.x / w).coerceIn(0f, 1f)
-            val yNorm = (event.y / h).coerceIn(0f, 1f)
+            val settings = sessionManager.getSettings()
+            if (!settings.touchEnabled) return@setOnTouchListener false
+            val status = sessionManager.getStatus()
+            val mapped = com.example.decoder.MjpegSurfaceDecoder.mapTouchToVideoNormalized(
+                touchX = event.x,
+                touchY = event.y,
+                viewW = v.width.coerceAtLeast(1).toFloat(),
+                viewH = v.height.coerceAtLeast(1).toFloat(),
+                videoW = status.videoWidth,
+                videoH = status.videoHeight,
+                mode = settings.scaleMode
+            )
+            val xNorm = mapped[0]
+            val yNorm = mapped[1]
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -279,7 +296,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
         btnOsdScale.setOnClickListener {
             val s = sessionManager.getSettings()
-            val next = if (s.scaleMode == ScaleMode.FIT) ScaleMode.FILL else ScaleMode.FIT
+            val next = s.scaleMode.next()
             sessionManager.updateSettings(s.copy(scaleMode = next))
             updateOsdButtons()
             updateSurfaceLayoutSize()
@@ -385,7 +402,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         btnOsdWinVol.text = if (s.winVolumeSyncEnabled) "Vol. Windows: Sync" else "Vol. Windows: Fijo"
         btnOsdMic.text = if (s.micCaptureEnabled) "Micrófono: ON" else "Micrófono: OFF"
         btnOsdTouch.text = if (s.touchEnabled) "Control táctil: ON" else "Control táctil: OFF"
-        btnOsdScale.text = if (s.scaleMode == ScaleMode.FIT) "Escala: Ajustar" else "Escala: Llenar"
+        btnOsdScale.text = "Escala: ${s.scaleMode.shortLabel}"
         btnOsdFps.text = if (s.showFpsCounter) "Contador FPS: ON" else "Contador FPS: OFF"
     }
 
@@ -501,30 +518,45 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             videoSurface.holder.setFormat(desiredFormat)
         }
 
-        // Match backing buffer to stream resolution so SurfaceFlinger scales on GPU with 0% CPU cost
-        videoSurface.holder.setFixedSize(status.videoWidth, status.videoHeight)
-
-        val videoAspect = status.videoWidth.toFloat() / status.videoHeight.toFloat()
-        val rootAspect = rootW.toFloat() / rootH.toFloat()
-        val targetW: Int
-        val targetH: Int
-        if (settings.scaleMode == ScaleMode.FILL) {
-            // Proportional cover: fills 100% of screen with zero stretching
-            if (videoAspect > rootAspect) {
-                targetH = rootH
-                targetW = (rootH * videoAspect).toInt().coerceAtLeast(1)
-            } else {
-                targetW = rootW
-                targetH = (rootW / videoAspect).toInt().coerceAtLeast(1)
+        val useLayoutBuffer = (settings.scaleMode == ScaleMode.FILL && status.codec == CodecType.MJPEG)
+        if (useLayoutBuffer) {
+            if (!lastBufferFromLayout) {
+                lastBufferFromLayout = true
+                lastBufferWidth = 0
+                lastBufferHeight = 0
+                videoSurface.holder.setSizeFromLayout()
             }
         } else {
-            // Proportional fit: shows entire desktop with zero cropping
-            if (videoAspect > rootAspect) {
-                targetW = rootW
-                targetH = (rootW / videoAspect).toInt().coerceAtLeast(1)
-            } else {
-                targetH = rootH
-                targetW = (rootH * videoAspect).toInt().coerceAtLeast(1)
+            if (lastBufferFromLayout || lastBufferWidth != status.videoWidth || lastBufferHeight != status.videoHeight) {
+                lastBufferFromLayout = false
+                lastBufferWidth = status.videoWidth
+                lastBufferHeight = status.videoHeight
+                // Match backing buffer to stream resolution so SurfaceFlinger scales on GPU with 0% CPU cost
+                videoSurface.holder.setFixedSize(status.videoWidth, status.videoHeight)
+            }
+        }
+
+        val targetW: Int
+        val targetH: Int
+        when (settings.scaleMode) {
+            ScaleMode.STRETCH, ScaleMode.FILL -> {
+                // Keep SurfaceView strictly MATCH_PARENT (never overflow FrameLayout on legacy API 16+).
+                // STRETCH: GPU SurfaceFlinger stretches videoW x videoH edge-to-edge with zero cropping.
+                // FILL: H.264 crops via MediaCodec VIDEO_SCALING_MODE; MJPEG crops via MjpegSurfaceDecoder.
+                targetW = FrameLayout.LayoutParams.MATCH_PARENT
+                targetH = FrameLayout.LayoutParams.MATCH_PARENT
+            }
+            ScaleMode.FIT -> {
+                // Proportional fit: shows entire desktop with zero cropping
+                val videoAspect = status.videoWidth.toFloat() / status.videoHeight.toFloat()
+                val rootAspect = rootW.toFloat() / rootH.toFloat()
+                if (videoAspect > rootAspect) {
+                    targetW = rootW
+                    targetH = (rootW / videoAspect).toInt().coerceAtLeast(1)
+                } else {
+                    targetH = rootH
+                    targetW = (rootH * videoAspect).toInt().coerceAtLeast(1)
+                }
             }
         }
 
@@ -534,6 +566,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
             lp.height = targetH
             lp.gravity = Gravity.CENTER
             videoSurface.layoutParams = lp
+            videoSurface.requestLayout()
         }
     }
 
@@ -542,6 +575,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     override fun surfaceCreated(holder: SurfaceHolder) {
         val s = sessionManager.getSettings()
         applyHighRefreshHint(maxOf(s.targetFps, sessionManager.getStatus().targetFps), s.preferHighRefreshDisplay, forceSurface = true)
+        updateSurfaceLayoutSize()
         sessionManager.attachSurface(holder)
     }
 

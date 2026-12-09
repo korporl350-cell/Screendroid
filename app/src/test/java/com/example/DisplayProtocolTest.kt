@@ -264,4 +264,85 @@ class DisplayProtocolTest {
         assertEquals(true, mjpeg120 in 15f..30f)
         assertEquals(true, h264120 in 2f..8f)
     }
+
+    @Test
+    fun `scaleMode stretch preserves IDs cycles cleanly and maps rects without cropping`() {
+        assertEquals(ScaleMode.FIT, ScaleMode.fromId(0))
+        assertEquals(ScaleMode.FILL, ScaleMode.fromId(1))
+        assertEquals(ScaleMode.STRETCH, ScaleMode.fromId(2))
+        assertEquals(ScaleMode.STRETCH, ScaleMode.FIT.next())
+        assertEquals(ScaleMode.FILL, ScaleMode.STRETCH.next())
+        assertEquals(ScaleMode.FIT, ScaleMode.FILL.next())
+
+        // 800x448 (16:9) inside 800x480 (5:3) tablet
+        val stretchRects = com.example.decoder.MjpegSurfaceDecoder.computeRectBounds(
+            800, 448, 800, 480, ScaleMode.STRETCH
+        )
+        assertArrayEquals(intArrayOf(0, 0, 800, 448, 0, 0, 800, 480), stretchRects)
+
+        val fitRects = com.example.decoder.MjpegSurfaceDecoder.computeRectBounds(
+            800, 448, 800, 480, ScaleMode.FIT
+        )
+        assertEquals(16, fitRects[5]) // 16px top bar
+        assertEquals(464, fitRects[7]) // 16px bottom bar
+
+        val fillRects = com.example.decoder.MjpegSurfaceDecoder.computeRectBounds(
+            800, 448, 800, 480, ScaleMode.FILL
+        )
+        assertEquals(0, fillRects[4])
+        assertEquals(800, fillRects[6])
+        assertEquals(true, fillRects[0] > 0 && fillRects[2] < 800) // horizontal crop
+    }
+
+    @Test
+    fun `touch mapping stays exact in FIT and STRETCH and adjusts for horizontal crop in FILL`() {
+        val stretchLeft = com.example.decoder.MjpegSurfaceDecoder.mapTouchToVideoNormalized(
+            0f, 240f, 800f, 480f, 800, 448, ScaleMode.STRETCH
+        )
+        assertEquals(0f, stretchLeft[0], 0.001f)
+        assertEquals(0.5f, stretchLeft[1], 0.001f)
+
+        val fillLeft = com.example.decoder.MjpegSurfaceDecoder.mapTouchToVideoNormalized(
+            0f, 240f, 800f, 480f, 800, 448, ScaleMode.FILL
+        )
+        val fillCenter = com.example.decoder.MjpegSurfaceDecoder.mapTouchToVideoNormalized(
+            400f, 240f, 800f, 480f, 800, 448, ScaleMode.FILL
+        )
+        val fillRight = com.example.decoder.MjpegSurfaceDecoder.mapTouchToVideoNormalized(
+            800f, 240f, 800f, 480f, 800, 448, ScaleMode.FILL
+        )
+        assertEquals(0.5f, fillCenter[0], 0.001f)
+        assertEquals(0.5f, fillCenter[1], 0.001f)
+        assertEquals(true, fillLeft[0] in 0.02f..0.05f)
+        assertEquals(true, fillRight[0] in 0.95f..0.98f)
+    }
+
+    @Test
+    fun `flush decoder flag and pong echo preserve protocol framing`() {
+        val cfgPayload = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN)
+            .put(1.toByte())
+            .putShort(800.toShort())
+            .putShort(448.toShort())
+            .put(60.toByte())
+            .putShort(0)
+            .array()
+        val pkt = DisplayProtocol.buildPacket(
+            type = DisplayProtocol.TYPE_CONFIG,
+            flags = DisplayProtocol.FLAG_FLUSH_DECODER,
+            timestampLo16 = 4321,
+            payload = cfgPayload
+        )
+        val parsed = DisplayProtocol.readPacket(ByteArrayInputStream(pkt))
+        assertEquals(DisplayProtocol.TYPE_CONFIG, parsed.type)
+        assertEquals(true, (parsed.flags and DisplayProtocol.FLAG_FLUSH_DECODER) != 0)
+        val cfg = DisplayProtocol.parseConfig(parsed.payload, parsed.length)!!
+        assertEquals(CodecType.H264, cfg.codec)
+        assertEquals(800, cfg.width)
+        assertEquals(448, cfg.height)
+
+        val pong = DisplayProtocol.buildPongPacket(51234)
+        val parsedPong = DisplayProtocol.readPacket(ByteArrayInputStream(pong))
+        assertEquals(DisplayProtocol.TYPE_PONG, parsedPong.type)
+        assertEquals(51234, parsedPong.timestampLo16)
+    }
 }

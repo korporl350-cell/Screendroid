@@ -56,6 +56,7 @@ TYPE_DISCONNECT = 0x7F
 
 FLAG_CODEC_CONFIG = 0x01
 FLAG_KEYFRAME = 0x02
+FLAG_FLUSH_DECODER = 0x04
 
 TOUCH_DOWN = 0
 TOUCH_MOVE = 1
@@ -427,9 +428,10 @@ def pack_packet(pkt_type: int, flags: int = 0, payload: bytes = b"") -> bytes:
     return header + payload
 
 
-def pack_config(codec_id: int, width: int, height: int, fps: int) -> bytes:
+def pack_config(codec_id: int, width: int, height: int, fps: int, flush_decoder: bool = False) -> bytes:
     payload = struct.pack(">BHHBH", codec_id, width, height, fps, 0)
-    return pack_packet(TYPE_CONFIG, 0, payload)
+    flags = FLAG_FLUSH_DECODER if flush_decoder else 0
+    return pack_packet(TYPE_CONFIG, flags, payload)
 
 
 def pack_audio_config(sample_rate: int, channels: int, bits: int = 16) -> bytes:
@@ -507,7 +509,7 @@ def detect_monitors_summary() -> list:
 
 
 class MonitorState:
-    """Tracks active monitor selection, tablet dimensions, codec/FPS toggles, bidirectional audio status, and optional GUI telemetry bridge."""
+    """Tracks active monitor selection, tablet dimensions, codec/FPS toggles, latency, buffer flush, isolated device serial, and optional GUI telemetry bridge."""
     def __init__(
         self,
         initial_idx: int,
@@ -516,14 +518,17 @@ class MonitorState:
         initial_fps: int = 60,
         telemetry_callback=None,
         initial_quality=None,
+        target_serial=None,
     ):
         self.lock = threading.Lock()
         self.requested_idx = initial_idx
         self.rescan_requested = False
         self.codec_toggle_requested = False
+        self.decoder_reset_requested = False
         self.target_fps = max(1, min(240, int(initial_fps)))
         self.fps_change_requested = False
         self.quality_override = None if initial_quality is None else max(10, min(95, int(initial_quality)))
+        self.target_serial = (target_serial or "").strip() or None
         self.tablet_w = 1280
         self.tablet_h = 800
         self.tablet_info_updated = False
@@ -534,6 +539,9 @@ class MonitorState:
         self.remote_mic_enabled = False
         self.audio_out_status = "Inicializando..." if local_audio_enabled else "Desactivado (--no-audio)"
         self.mic_in_status = "En espera (activa 'Micrófono' en tablet)"
+        self.rtt_ms = None
+        self.raw_rtt_ms = None
+        self.last_pong_mono = 0.0
         self.stop_requested = False
         self.telemetry_callback = telemetry_callback
 
@@ -568,6 +576,15 @@ class MonitorState:
             self.requested_idx = idx
         self.emit_telemetry("monitor_selected", index=idx)
 
+    def get_target_serial(self):
+        with self.lock:
+            return self.target_serial
+
+    def set_target_serial(self, serial):
+        clean = (serial or "").strip() or None
+        with self.lock:
+            self.target_serial = clean
+
     def request_rescan(self):
         with self.lock:
             self.rescan_requested = True
@@ -587,6 +604,36 @@ class MonitorState:
             flag = self.codec_toggle_requested
             self.codec_toggle_requested = False
             return flag
+
+    def request_decoder_reset(self):
+        with self.lock:
+            self.decoder_reset_requested = True
+
+    def consume_decoder_reset(self) -> bool:
+        with self.lock:
+            flag = self.decoder_reset_requested
+            self.decoder_reset_requested = False
+            return flag
+
+    def record_rtt_ms(self, rtt_ms: float):
+        sample = max(0.1, float(rtt_ms))
+        with self.lock:
+            if self.rtt_ms is None:
+                self.rtt_ms = sample
+            else:
+                self.rtt_ms = (self.rtt_ms * 0.65) + (sample * 0.35)
+            self.raw_rtt_ms = sample
+            self.last_pong_mono = time.monotonic()
+            smoothed = self.rtt_ms
+        self.emit_telemetry("latency", latency_ms=smoothed, raw_latency_ms=sample)
+
+    def get_latency_ms(self):
+        with self.lock:
+            if self.rtt_ms is None or self.last_pong_mono <= 0.0:
+                return None
+            if (time.monotonic() - self.last_pong_mono) > 4.0:
+                return None
+            return self.rtt_ms
 
     def get_target_fps(self) -> int:
         with self.lock:
@@ -720,7 +767,7 @@ def print_monitors_banner(monitors: list, active_idx: int, tablet_w: int, tablet
         print("  Pulsa Win + P -> 'Extender' y luego pulsa [R] aqui para activar Monitor 2.")
     else:
         print(f"\n  Transmitiendo Monitor {active_idx} con puntero visible.")
-        print(f"  Teclas: [1..{len(monitors)}] monitor | [F] fps | [C] codec | [A] audio | [W] vol.Windows | [R] reescanear | [Q] salir.")
+        print(f"  Teclas: [1..{len(monitors)}] monitor | [F] fps | [C] codec | [B] reiniciar bufer | [A] audio | [W] vol.Windows | [R] reescanear | [Q] salir.")
     state.emit_telemetry(
         "monitors",
         monitors=mon_summary,
@@ -748,6 +795,9 @@ def start_live_key_listener(state: MonitorState):
         elif ch == "c":
             state.request_codec_toggle()
             print("\n-> Cambiando codec de video (MJPEG <-> H.264)...")
+        elif ch == "b":
+            state.request_decoder_reset()
+            print("\n-> Reiniciando bufer del decodificador...")
         elif ch == "a":
             on = state.toggle_local_audio()
             print(f"\n-> Audio PC -> Tablet: {'ACTIVO' if on else 'SILENCIADO'}")
@@ -904,11 +954,12 @@ class AoaTransport:
     ACCESSORY_VID = 0x18D1
     ACCESSORY_PIDS = (0x2D00, 0x2D01, 0x2D04, 0x2D05)
 
-    def __init__(self):
+    def __init__(self, target_serial: str = None):
         import usb.core
         import usb.util
         self.usb_core = usb.core
         self.usb_util = usb.util
+        self.target_serial = (target_serial or "").strip() or None
         dev = self._find_or_switch_device()
         self.dev = dev
         if sys.platform != "win32":
@@ -930,13 +981,28 @@ class AoaTransport:
             raise RuntimeError("Endpoints USB AOA no encontrados en el dispositivo")
         self.lock = threading.Lock()
 
+    def _matches_target_serial(self, dev) -> bool:
+        if not self.target_serial:
+            return True
+        try:
+            idx = getattr(dev, "iSerialNumber", 0)
+            if not idx:
+                return False
+            serial = self.usb_util.get_string(dev, idx)
+            return bool(serial and serial.strip() == self.target_serial)
+        except Exception:
+            return False
+
     def _find_or_switch_device(self):
         for pid in self.ACCESSORY_PIDS:
-            d = self.usb_core.find(idVendor=self.ACCESSORY_VID, idProduct=pid)
-            if d is not None:
-                return d
+            devs = list(self.usb_core.find(find_all=True, idVendor=self.ACCESSORY_VID, idProduct=pid))
+            for d in devs:
+                if self._matches_target_serial(d):
+                    return d
 
         candidates = [d for d in self.usb_core.find(find_all=True) if d.bDeviceClass != 9]
+        if self.target_serial:
+            candidates = [d for d in candidates if self._matches_target_serial(d)]
         for d in candidates:
             try:
                 ver = d.ctrl_transfer(0xC0, 51, 0, 0, 2)
@@ -953,9 +1019,12 @@ class AoaTransport:
         for _ in range(20):
             time.sleep(0.25)
             for pid in self.ACCESSORY_PIDS:
-                d = self.usb_core.find(idVendor=self.ACCESSORY_VID, idProduct=pid)
-                if d is not None:
-                    return d
+                devs = list(self.usb_core.find(find_all=True, idVendor=self.ACCESSORY_VID, idProduct=pid))
+                for d in devs:
+                    if self._matches_target_serial(d):
+                        return d
+        if self.target_serial:
+            raise RuntimeError(f"No se encontro el dispositivo ({self.target_serial}) en modo USB AOA")
         raise RuntimeError("No se encontro tablet en modo USB AOA")
 
     @staticmethod
@@ -1029,6 +1098,21 @@ class PrioritizedTransport:
             d = self.dropped_video
             self.dropped_video = 0
             return d
+
+    def flush_video_buffers(self) -> int:
+        """Discards pending queued video frames immediately while preserving control/codec config packets."""
+        with self.cond:
+            flushed = 0
+            if self.mjpeg_slot is not None:
+                self.mjpeg_slot = None
+                flushed += 1
+            if self.h264_q:
+                kept = deque(item for item in self.h264_q if item[0])
+                flushed += len(self.h264_q) - len(kept)
+                self.h264_q = kept
+            self.h264_drop_until_keyframe = False
+            self.cond.notify_all()
+            return flushed
 
     def send(self, data: bytes):
         self.send_control(data)
@@ -1980,6 +2064,9 @@ def start_pc_audio_loopback_thread(transport, state: MonitorState, stop_event: t
 
 
 def start_backchannel_and_ping(transport, injector: TouchInjector, state: MonitorState, mic_receiver: TabletMicReceiver, stop_event: threading.Event):
+    ping_lock = threading.Lock()
+    pending_pings = {}
+
     if hasattr(transport, "recv_exact"):
         def _call_recv(n: int) -> bytes:
             try:
@@ -1991,14 +2078,20 @@ def start_backchannel_and_ping(transport, injector: TouchInjector, state: Monito
             try:
                 while not state.stop_requested and not stop_event.is_set():
                     hdr = _call_recv(12)
-                    magic, pkt_type, _flags, _ts, plen = struct.unpack(">4sBBHI", hdr)
+                    magic, pkt_type, _flags, ts_lo16, plen = struct.unpack(">4sBBHI", hdr)
                     if magic != MAGIC:
                         continue
                     if plen > 4 * 1024 * 1024:
                         raise EOFError(f"Paquete entrante invalido: {plen} bytes")
                     payload = _call_recv(plen) if plen > 0 else b""
                     try:
-                        if pkt_type == TYPE_TOUCH:
+                        if pkt_type == TYPE_PONG:
+                            with ping_lock:
+                                sent_mono = pending_pings.pop(ts_lo16, None)
+                            if sent_mono is not None:
+                                rtt_ms = max(0.1, (time.perf_counter() - sent_mono) * 1000.0)
+                                state.record_rtt_ms(rtt_ms)
+                        elif pkt_type == TYPE_TOUCH:
                             injector.handle_touch(payload)
                         elif pkt_type == TYPE_DISPLAY_INFO and len(payload) >= 4:
                             tw, th = struct.unpack(">HH", payload[:4])
@@ -2024,11 +2117,21 @@ def start_backchannel_and_ping(transport, injector: TouchInjector, state: Monito
 
     def ping_loop():
         while not state.stop_requested and not stop_event.is_set():
-            time.sleep(1.0)
+            time.sleep(0.5)
             if stop_event.is_set() or state.stop_requested:
                 break
             try:
-                _send_ctrl(transport, pack_packet(TYPE_PING))
+                now_mono = time.perf_counter()
+                ts_lo16 = int(time.time() * 1000) & 0xFFFF
+                with ping_lock:
+                    while ts_lo16 in pending_pings:
+                        ts_lo16 = (ts_lo16 + 1) & 0xFFFF
+                    if len(pending_pings) > 32:
+                        oldest = next(iter(pending_pings))
+                        pending_pings.pop(oldest, None)
+                    pending_pings[ts_lo16] = now_mono
+                pkt = struct.pack(">4sBBHI", MAGIC, TYPE_PING, 0, ts_lo16, 0)
+                _send_ctrl(transport, pkt)
             except Exception:
                 stop_event.set()
                 break
@@ -2335,6 +2438,10 @@ class LatestFrameMailbox:
             self.slot = None
             return item
 
+    def clear(self):
+        with self.cond:
+            self.slot = None
+
     def close(self):
         with self.cond:
             self.closed = True
@@ -2364,6 +2471,10 @@ class LatestOrderedPacketMailbox:
             item = self.slot
             self.slot = None
             return item
+
+    def clear(self):
+        with self.cond:
+            self.slot = None
 
     def close(self):
         with self.cond:
@@ -2535,6 +2646,14 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                 if state.consume_fps_change():
                     reconfigure_requested[0] = True
                     break
+                if state.consume_decoder_reset():
+                    raw_mailbox.clear()
+                    pkt_mailbox.clear()
+                    flushed = transport.flush_video_buffers() if hasattr(transport, "flush_video_buffers") else 0
+                    _send_ctrl(transport, pack_config(2, target_w, target_h, fps, flush_decoder=True))
+                    next_frame_t = time.perf_counter()
+                    state.emit_telemetry("buffer_reset", codec="MJPEG", flushed=flushed)
+                    print(f"\n-> Bufer MJPEG reiniciado (descartados={flushed}).")
                 new_tw, new_th, tab_updated = state.consume_tablet_size()
                 desired = state.get_index()
                 rescan = state.consume_rescan()
@@ -2720,6 +2839,7 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                 real_fps = frames / dt
                 mbps = (total_bytes * 8) / (dt * 1_000_000)
                 dropped = transport.consume_dropped_video() if hasattr(transport, "consume_dropped_video") else 0
+                latency_ms = state.get_latency_ms()
                 if state.telemetry_callback is not None:
                     state.emit_telemetry(
                         "stats",
@@ -2729,13 +2849,15 @@ def stream_mjpeg_turbo(transport, state: MonitorState, injector: TouchInjector, 
                         height=target_h,
                         monitor=active_idx,
                         dropped=dropped,
+                        latency_ms=latency_ms,
                         codec="MJPEG",
                         detail=f"MJPEG {backend_name.upper()} · Q{quality}",
                         target_fps=fps,
                     )
                 else:
                     drop_txt = f" | descartados={dropped}" if dropped > 0 else ""
-                    print(f"\r[Monitor {active_idx}] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
+                    lat_txt = f" | {latency_ms:.1f}ms" if latency_ms is not None else ""
+                    print(f"\r[Monitor {active_idx}] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{lat_txt}{drop_txt}   ", end="")
                     _safe_stdout_flush()
                 frames = 0
                 total_bytes = 0
@@ -2960,6 +3082,7 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
         feed_box = LatestFrameMailbox()
         reconfigure_requested = [False]
         codec_switch_requested = [False]
+        decoder_reset_requested = [False]
         grab_failed = [False]
 
         def drain_stderr():
@@ -2985,6 +3108,9 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                 while proc.poll() is None and not _is_stopped() and not feed_box.closed:
                     if state.consume_codec_toggle():
                         codec_switch_requested[0] = True
+                        break
+                    if state.consume_decoder_reset():
+                        decoder_reset_requested[0] = True
                         break
                     if state.consume_fps_change():
                         reconfigure_requested[0] = True
@@ -3095,6 +3221,7 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                         real_fps = frames / dt
                         mbps = (total_bytes * 8) / (dt * 1_000_000)
                         dropped = transport.consume_dropped_video() if hasattr(transport, "consume_dropped_video") else 0
+                        latency_ms = state.get_latency_ms()
                         if state.telemetry_callback is not None:
                             state.emit_telemetry(
                                 "stats",
@@ -3104,24 +3231,26 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                                 height=target_h,
                                 monitor=active_idx,
                                 dropped=dropped,
+                                latency_ms=latency_ms,
                                 codec="H264",
                                 detail=f"H.264 ffmpeg · {bitrate}",
                                 target_fps=fps,
                             )
                         else:
                             drop_txt = f" | omitidos={dropped}" if dropped > 0 else ""
-                            print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{drop_txt}   ", end="")
+                            lat_txt = f" | {latency_ms:.1f}ms" if latency_ms is not None else ""
+                            print(f"\r[Monitor {active_idx} H264] {target_w}x{target_h} | {real_fps:.1f} FPS | {mbps:.2f} Mbps{lat_txt}{drop_txt}   ", end="")
                             _safe_stdout_flush()
                         frames = 0
                         total_bytes = 0
                         t_stat = now
 
         read_stdout = getattr(proc.stdout, "read1", proc.stdout.read)
-        while not _is_stopped():
+        while not _is_stopped() and not decoder_reset_requested[0]:
             if hasattr(transport, "raise_if_broken"):
                 transport.raise_if_broken()
             chunk = read_stdout(65536)
-            if not chunk:
+            if not chunk or decoder_reset_requested[0]:
                 break
             buf.extend(chunk)
             while True:
@@ -3136,11 +3265,12 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
                 if nal_body:
                     _dispatch_events(assembler.push_nal(b"\x00\x00\x00\x01" + nal_body))
 
-        # Flush trailing NAL if EOF reached cleanly
-        first, sc_len1 = _find_annexb_start(buf, 0)
-        if first >= 0 and len(buf) > first + sc_len1:
-            _dispatch_events(assembler.push_nal(b"\x00\x00\x00\x01" + bytes(buf[first + sc_len1:])))
-        _dispatch_events(assembler.flush())
+        if not decoder_reset_requested[0]:
+            # Flush trailing NAL if EOF reached cleanly
+            first, sc_len1 = _find_annexb_start(buf, 0)
+            if first >= 0 and len(buf) > first + sc_len1:
+                _dispatch_events(assembler.push_nal(b"\x00\x00\x00\x01" + bytes(buf[first + sc_len1:])))
+            _dispatch_events(assembler.flush())
 
         feed_box.close()
         grab_thread.join(timeout=0.8)
@@ -3150,6 +3280,22 @@ def stream_h264_turbo(transport, state: MonitorState, injector: TouchInjector, m
             return "transport_error"
         if _is_stopped():
             return "stopped"
+        if decoder_reset_requested[0]:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                proc = None
+            flushed = transport.flush_video_buffers() if hasattr(transport, "flush_video_buffers") else 0
+            _send_ctrl(transport, pack_config(1, target_w, target_h, fps, flush_decoder=True))
+            state.emit_telemetry("buffer_reset", codec="H264", flushed=flushed)
+            print(f"\n-> Bufer H.264 reiniciado (descartados={flushed}).")
+            return "reconfigure"
         if codec_switch_requested[0]:
             return "switch_codec"
         if reconfigure_requested[0]:
@@ -3260,15 +3406,170 @@ def find_adb_executable():
     return None
 
 
-def connect_transport(args):
+def parse_adb_devices_output(raw_text: str) -> list:
+    """Parses `adb devices -l` into structured entries without touching unrelated devices."""
+    devices = []
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("List of devices") or line.startswith("* "):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial = parts[0].strip()
+        state = parts[1].strip().lower()
+        meta = {}
+        for tok in parts[2:]:
+            if ":" in tok:
+                k, v = tok.split(":", 1)
+                meta[k.strip()] = v.strip()
+        raw_model = meta.get("model") or meta.get("device") or meta.get("product") or ""
+        clean_model = raw_model.replace("_", " ").strip() or "Android"
+        status_map = {
+            "device": "Listo",
+            "unauthorized": "Autorizar USB en pantalla",
+            "offline": "Sin respuesta (offline)",
+            "authorizing": "Autorizando USB...",
+            "no permissions": "Sin permisos USB",
+            "recovery": "Modo Recovery",
+            "sideload": "Modo Sideload",
+        }
+        status_label = status_map.get(state, state or "Desconocido")
+        devices.append({
+            "serial": serial,
+            "state": state,
+            "ready": (state == "device"),
+            "model": clean_model,
+            "product": meta.get("product", ""),
+            "transport_id": meta.get("transport_id", ""),
+            "status_label": status_label,
+            "display_label": f"{clean_model} · {serial}",
+        })
+    return devices
+
+
+def scan_adb_devices(adb_bin: str = None, timeout: float = 4.0) -> list:
+    """Queries connected ADB devices safely without modifying any device state."""
+    adb_exe = adb_bin or find_adb_executable()
+    if not adb_exe:
+        return []
+    try:
+        adb_dir = os.path.dirname(adb_exe) or None
+        res = subprocess.run(
+            [adb_exe, "devices", "-l"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=adb_dir,
+            creationflags=_WIN_SUBPROCESS_FLAGS,
+        )
+        if res.returncode != 0:
+            return []
+        return parse_adb_devices_output(res.stdout)
+    except Exception:
+        return []
+
+
+def resolve_adb_target(adb_bin: str, selected_serial: str = None) -> tuple:
+    """
+    Strictly resolves the target serial for ADB operations.
+    When selected_serial is provided, NEVER falls back to or touches other devices.
+    """
+    devices = scan_adb_devices(adb_bin=adb_bin)
+    target = (selected_serial or "").strip() or None
+
+    if target:
+        match = next((d for d in devices if d["serial"] == target), None)
+        if match is None:
+            raise RuntimeError(f"Dispositivo elegido ({target}) no detectado por USB")
+        if match["state"] == "unauthorized":
+            raise RuntimeError(
+                f"Dispositivo '{match['model']}' ({target}) sin autorizacion: unauthorized"
+            )
+        if match["state"] == "offline":
+            raise RuntimeError(
+                f"Dispositivo '{match['model']}' ({target}) sin respuesta: offline"
+            )
+        if not match["ready"]:
+            raise RuntimeError(
+                f"Dispositivo '{match['model']}' ({target}) no disponible ({match['state']})"
+            )
+        return target, match
+
+    if not devices:
+        raise RuntimeError("no devices/emulators found")
+    if len(devices) == 1:
+        only = devices[0]
+        if only["state"] == "unauthorized":
+            raise RuntimeError("device unauthorized")
+        if only["state"] == "offline":
+            raise RuntimeError("device offline")
+        if not only["ready"]:
+            raise RuntimeError(f"device {only['state']}")
+        return only["serial"], only
+
+    raise RuntimeError(
+        "more than one device/emulator (selecciona un dispositivo especifico o usa --serial)"
+    )
+
+
+def remove_adb_forward(port: int, serial: str = None, adb_bin: str = None) -> bool:
+    """Removes the TCP forward rule strictly on `serial` without affecting other Android devices."""
+    if not serial:
+        return False
+    adb_exe = adb_bin or find_adb_executable()
+    if not adb_exe:
+        return False
+    try:
+        adb_dir = os.path.dirname(adb_exe) or None
+        subprocess.run(
+            [adb_exe, "-s", serial, "forward", "--remove", f"tcp:{int(port)}"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            cwd=adb_dir,
+            creationflags=_WIN_SUBPROCESS_FLAGS,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def kill_adb_server(adb_bin: str = None, timeout: float = 3.5) -> bool:
+    """Terminates the local ADB daemon cleanly so zero background adb.exe processes remain."""
+    adb_exe = adb_bin or find_adb_executable()
+    if not adb_exe:
+        return False
+    try:
+        adb_dir = os.path.dirname(adb_exe) or None
+        res = subprocess.run(
+            [adb_exe, "kill-server"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=adb_dir,
+            creationflags=_WIN_SUBPROCESS_FLAGS,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def connect_transport(args, state: MonitorState = None):
     if args.mode == "adb":
         adb_bin = find_adb_executable()
         if not adb_bin:
             raise RuntimeError("No se encontro 'adb' en PATH ni incluido en platform-tools (instala Android Platform-Tools)")
+
+        requested_serial = state.get_target_serial() if state is not None else getattr(args, "serial", None)
+        target_serial, _dev_info = resolve_adb_target(adb_bin, requested_serial)
+        adb_dir = os.path.dirname(adb_bin) or None
+
+        # Clear any stale forward ONLY on target_serial before binding fresh port
+        remove_adb_forward(args.port, serial=target_serial, adb_bin=adb_bin)
         try:
-            adb_dir = os.path.dirname(adb_bin) or None
             subprocess.run(
-                [adb_bin, "forward", f"tcp:{args.port}", f"tcp:{args.port}"],
+                [adb_bin, "-s", target_serial, "forward", f"tcp:{args.port}", f"tcp:{args.port}"],
                 check=True,
                 timeout=12,
                 capture_output=True,
@@ -3277,22 +3578,27 @@ def connect_transport(args):
                 creationflags=_WIN_SUBPROCESS_FLAGS,
             )
         except subprocess.TimeoutExpired:
-            raise RuntimeError("adb forward tardo mas de 12s en responder")
+            raise RuntimeError(f"adb forward tardo mas de 12s en responder ({target_serial})")
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or exc.stdout or "").strip() or "sin dispositivo ADB autorizado"
-            raise RuntimeError(f"adb forward fallo ({detail})")
-        return TcpTransport("127.0.0.1", args.port)
+            raise RuntimeError(f"adb forward fallo en {target_serial} ({detail})")
+
+        if state is not None:
+            state.emit_telemetry("adb_bound", serial=target_serial, port=args.port, adb_bin=adb_bin)
+        return TcpTransport("127.0.0.1", args.port), (adb_bin, target_serial, args.port)
     elif args.mode == "tcp":
-        return TcpTransport(args.host, args.port)
+        return TcpTransport(args.host, args.port), None
     elif args.mode == "udp":
-        return UdpTransport(args.host, args.port)
+        return UdpTransport(args.host, args.port), None
     else:
-        return AoaTransport()
+        requested_serial = state.get_target_serial() if state is not None else getattr(args, "serial", None)
+        return AoaTransport(target_serial=requested_serial), None
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Screendroid PC Host (Video Multi-Hilo + Cursor + Audio Bidireccional)")
     parser.add_argument("--mode", choices=["adb", "tcp", "udp", "aoa"], default="adb")
+    parser.add_argument("--serial", default=None, help="Serial exacto del dispositivo Android para aislar ADB/AOA")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=27183)
     parser.add_argument("--monitor", type=int, default=2, help="Monitor inicial por defecto (2=segundo monitor)")
@@ -3334,6 +3640,7 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
             local_win_volume_enabled=not args.no_win_volume,
             initial_fps=initial_fps,
             initial_quality=args.quality,
+            target_serial=getattr(args, "serial", None),
         )
     if enable_key_listener:
         start_live_key_listener(state)
@@ -3346,11 +3653,12 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
     with WindowsHighResTimer(1):
         while not state.stop_requested:
             raw_transport = None
+            adb_binding = None
             transport = None
             mic_receiver = None
             session_stop = threading.Event()
             try:
-                raw_transport = connect_transport(args)
+                raw_transport, adb_binding = connect_transport(args, state=state)
                 last_wait_msg = None
                 state.emit_telemetry("status", state="connected", message=f"Conectado por {args.mode.upper()}")
                 transport = PrioritizedTransport(raw_transport, stop_event=session_stop)
@@ -3440,6 +3748,9 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
                     transport.close()
                 elif raw_transport is not None:
                     raw_transport.close()
+                if adb_binding is not None:
+                    b_adb, b_serial, b_port = adb_binding
+                    remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb)
 
     state.emit_telemetry("status", state="stopped", message="Transmision detenida")
     print("\nTransmision USB finalizada.")

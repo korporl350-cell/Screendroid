@@ -78,6 +78,10 @@
     <string name="high_fps_section_bandwidth">Ancho de banda USB estimado</string>
     <string name="high_fps_section_pc">Comandos y requisitos en PC (Windows)</string>
 
+    <string name="scale_mode_fit">Ajustar (Mantener relación de aspecto)</string>
+    <string name="scale_mode_stretch">Estirar (Pantalla completa sin recortes)</string>
+    <string name="scale_mode_fill">Llenar (Recortar bordes)</string>
+
     <string name="section_about">Acerca de y Licencia</string>
     <string name="about_version">Screendroid v1.1.2</string>
     <string name="about_author">Autor / Empresa: KorCore Sym</string>

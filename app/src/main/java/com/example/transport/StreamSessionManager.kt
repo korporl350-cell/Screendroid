@@ -383,7 +383,8 @@ class StreamSessionManager private constructor(private val appContext: Context) 
             DisplayProtocol.TYPE_CONFIG -> {
                 val cfg = DisplayProtocol.parseConfig(packet.payload, packet.length) ?: return
                 val effectiveCodec = resolveCodec(cfg.codec)
-                configureDecoder(effectiveCodec, cfg.width, cfg.height, cfg.targetFps)
+                val forceFlush = (packet.flags and DisplayProtocol.FLAG_FLUSH_DECODER) != 0
+                configureDecoder(effectiveCodec, cfg.width, cfg.height, cfg.targetFps, forceFlush = forceFlush)
                 updateStatus {
                     it.copy(
                         stage = ConnectionStage.STREAMING,
@@ -522,11 +523,20 @@ class StreamSessionManager private constructor(private val appContext: Context) 
         }
     }
 
-    private fun configureDecoder(codec: CodecType, width: Int, height: Int, targetFps: Int = settings.targetFps) {
+    private fun configureDecoder(
+        codec: CodecType,
+        width: Int,
+        height: Int,
+        targetFps: Int = settings.targetFps,
+        forceFlush: Boolean = false
+    ) {
         synchronized(decoderLock) {
             val sizeChanged = (width != streamWidth || height != streamHeight)
             val codecChanged = (codec != activeCodec)
             if (!sizeChanged && !codecChanged && activeDecoder != null) {
+                if (forceFlush) {
+                    activeDecoder?.flush()
+                }
                 return
             }
 

@@ -454,7 +454,16 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:minHeight="48dp"
-                    android:text="Ajustar (Mantener relación de aspecto)"
+                    android:text="@string/scale_mode_fit"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <RadioButton
+                    android:id="@+id/rb_scale_stretch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/scale_mode_stretch"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
 
@@ -463,7 +472,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:minHeight="48dp"
-                    android:text="Llenar toda la pantalla"
+                    android:text="@string/scale_mode_fill"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
             </RadioGroup>

@@ -61,8 +61,26 @@ class H264HardwareDecoder(
         }
     }
 
+    @Volatile
+    private var currentScaleMode: ScaleMode = ScaleMode.FIT
+
     override fun setScaleMode(scaleMode: ScaleMode) {
-        // Aspect ratio / scaling for SurfaceView is managed by DisplayActivity layout bounds.
+        currentScaleMode = scaleMode
+        synchronized(lock) {
+            mediaCodec?.let { applyVideoScalingLocked(it, scaleMode) }
+        }
+    }
+
+    private fun applyVideoScalingLocked(codec: MediaCodec, mode: ScaleMode) {
+        val scaling = if (mode == ScaleMode.FILL) {
+            MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+        } else {
+            MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT
+        }
+        try {
+            codec.setVideoScalingMode(scaling)
+        } catch (_: Exception) {
+        }
     }
 
     override fun decodeFrame(data: ByteArray, length: Int, flags: Int, presentationTimeUs: Long) {
@@ -131,6 +149,30 @@ class H264HardwareDecoder(
         }
     }
 
+    override fun flush() {
+        synchronized(lock) {
+            cachedKeyframe = null
+            waitingForKeyframe = true
+            spsPpsSentToCodec = false
+            if (released) return
+            val codec = mediaCodec ?: return
+            try {
+                codec.flush()
+                val csd = cachedSpsPps
+                if (csd != null && queueBufferLocked(codec, csd, csd.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, CONFIG_TIMEOUT_US)) {
+                    spsPpsSentToCodec = true
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaCodec flush failed, recreating decoder", e)
+                val surface = configuredSurface
+                releaseCodecInternal()
+                if (surface != null && surface.isValid) {
+                    initCodecLocked(surface, videoWidth, videoHeight)
+                }
+            }
+        }
+    }
+
     override fun release() {
         synchronized(lock) {
             released = true
@@ -178,6 +220,7 @@ class H264HardwareDecoder(
                     throw cfgErr
                 }
             }
+            applyVideoScalingLocked(codec, currentScaleMode)
             codec.start()
 
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {

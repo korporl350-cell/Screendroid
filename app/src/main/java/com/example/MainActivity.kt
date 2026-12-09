@@ -51,6 +51,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
 
     private lateinit var rgScale: RadioGroup
     private lateinit var rbScaleFit: RadioButton
+    private lateinit var rbScaleStretch: RadioButton
     private lateinit var rbScaleFill: RadioButton
 
     private lateinit var cbTouch: CheckBox
@@ -167,6 +168,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
 
         rgScale = findViewById(R.id.rg_scale)
         rbScaleFit = findViewById(R.id.rb_scale_fit)
+        rbScaleStretch = findViewById(R.id.rb_scale_stretch)
         rbScaleFill = findViewById(R.id.rb_scale_fill)
 
         cbTouch = findViewById(R.id.cb_touch_backchannel)
@@ -199,6 +201,7 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
         }
         when (s.scaleMode) {
             ScaleMode.FIT -> rbScaleFit.isChecked = true
+            ScaleMode.STRETCH -> rbScaleStretch.isChecked = true
             ScaleMode.FILL -> rbScaleFill.isChecked = true
         }
         cbTouch.isChecked = s.touchEnabled
@@ -294,7 +297,11 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
 
         rgScale.setOnCheckedChangeListener { _, checkedId ->
             if (updatingUi) return@setOnCheckedChangeListener
-            val scale = if (checkedId == R.id.rb_scale_fill) ScaleMode.FILL else ScaleMode.FIT
+            val scale = when (checkedId) {
+                R.id.rb_scale_stretch -> ScaleMode.STRETCH
+                R.id.rb_scale_fill -> ScaleMode.FILL
+                else -> ScaleMode.FIT
+            }
             sessionManager.updateSettings(sessionManager.getSettings().copy(scaleMode = scale))
         }
 

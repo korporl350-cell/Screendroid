@@ -163,6 +163,14 @@ class MjpegSurfaceDecoder(
         }
     }
 
+    override fun flush() {
+        val pending = latestFrame.getAndSet(null)
+        if (pending != null) {
+            framePool?.recycle(pending.data)
+        }
+        framePool?.clear()
+    }
+
     override fun release() {
         running.set(false)
         val pending = latestFrame.getAndSet(null)
@@ -272,8 +280,49 @@ class MjpegSurfaceDecoder(
                         srcL = 0; srcT = top; srcR = bmpW; srcB = top + cropH
                     }
                 }
+                ScaleMode.STRETCH -> {
+                    // Full source bitmap mapped edge-to-edge to full canvas (0 cropping, 0 bars)
+                    srcL = 0; srcT = 0; srcR = bmpW; srcB = bmpH
+                    dstL = 0; dstT = 0; dstR = canvasW; dstB = canvasH
+                }
             }
             return intArrayOf(srcL, srcT, srcR, srcB, dstL, dstT, dstR, dstB)
+        }
+
+        /**
+         * Maps raw view touch coordinates to normalized [0, 1] desktop coordinates,
+         * accounting for proportional center-cropping in [ScaleMode.FILL].
+         */
+        internal fun mapTouchToVideoNormalized(
+            touchX: Float,
+            touchY: Float,
+            viewW: Float,
+            viewH: Float,
+            videoW: Int,
+            videoH: Int,
+            mode: ScaleMode
+        ): FloatArray {
+            val safeW = if (viewW > 0f) viewW else 1f
+            val safeH = if (viewH > 0f) viewH else 1f
+            val rawX = (touchX / safeW).coerceIn(0f, 1f)
+            val rawY = (touchY / safeH).coerceIn(0f, 1f)
+
+            if (mode != ScaleMode.FILL || videoW <= 0 || videoH <= 0) {
+                return floatArrayOf(rawX, rawY)
+            }
+            val videoAspect = videoW.toFloat() / videoH.toFloat()
+            val viewAspect = safeW / safeH
+            return if (videoAspect > viewAspect) {
+                val visibleFrac = (viewAspect / videoAspect).coerceIn(0.01f, 1f)
+                val offset = (1f - visibleFrac) * 0.5f
+                floatArrayOf((offset + rawX * visibleFrac).coerceIn(0f, 1f), rawY)
+            } else if (viewAspect > videoAspect) {
+                val visibleFrac = (videoAspect / viewAspect).coerceIn(0.01f, 1f)
+                val offset = (1f - visibleFrac) * 0.5f
+                floatArrayOf(rawX, (offset + rawY * visibleFrac).coerceIn(0f, 1f))
+            } else {
+                floatArrayOf(rawX, rawY)
+            }
         }
 
         internal fun computeRects(
