@@ -3369,7 +3369,7 @@ def _stage_bundled_platform_tools(src_dir: str):
     return src_adb
 
 
-def find_adb_executable(prefer_bundled: bool = False):
+def find_adb_executable(prefer_bundled: bool = True):
     """
     Finds adb reliably. In frozen ScreendroidHost.exe (or prefer_bundled=True),
     prefers the bundled Google platform-tools binary first so outdated PATH adb.exe
@@ -3433,13 +3433,16 @@ def parse_adb_devices_output(raw_text: str) -> list:
     devices = []
     for raw_line in (raw_text or "").splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("List of devices") or line.startswith("* "):
+        if not line or line.startswith("List of devices") or line.startswith("*"):
             continue
         parts = line.split()
         if len(parts) < 2:
             continue
         serial = parts[0].strip()
         state = parts[1].strip().lower()
+        if state == "no" and len(parts) > 2 and parts[2].lower() == "permissions":
+            state = "no permissions"
+            parts = [parts[0], state] + parts[3:]
         meta = {}
         for tok in parts[2:]:
             if ":" in tok:
@@ -3470,26 +3473,31 @@ def parse_adb_devices_output(raw_text: str) -> list:
     return devices
 
 
-def scan_adb_devices(adb_bin: str = None, timeout: float = 4.0) -> list:
-    """Queries connected ADB devices safely without modifying any device state."""
-    adb_exe = adb_bin or find_adb_executable()
+def scan_adb_devices(adb_bin: str = None, timeout: float = 6.0) -> list:
+    """Queries connected ADB devices safely with auto-retry if daemon was cold-starting."""
+    adb_exe = adb_bin or find_adb_executable(prefer_bundled=True)
     if not adb_exe:
         return []
-    try:
-        adb_dir = os.path.dirname(adb_exe) or None
-        res = subprocess.run(
-            [adb_exe, "devices", "-l"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=adb_dir,
-            creationflags=_WIN_SUBPROCESS_FLAGS,
-        )
-        if res.returncode != 0:
-            return []
-        return parse_adb_devices_output(res.stdout)
-    except Exception:
-        return []
+    adb_dir = os.path.dirname(adb_exe) or None
+    for attempt in (1, 2):
+        try:
+            res = subprocess.run(
+                [adb_exe, "devices", "-l"],
+                capture_output=True,
+                text=True,
+                timeout=timeout if attempt == 1 else 3.5,
+                cwd=adb_dir,
+                creationflags=_WIN_SUBPROCESS_FLAGS,
+            )
+            if res.returncode == 0:
+                return parse_adb_devices_output(res.stdout)
+            # If server daemon was just being spawned, give it a moment and retry once
+            time.sleep(0.35)
+        except subprocess.TimeoutExpired:
+            time.sleep(0.35)
+        except Exception:
+            break
+    return []
 
 
 def resolve_adb_target(adb_bin: str, selected_serial: str = None) -> tuple:

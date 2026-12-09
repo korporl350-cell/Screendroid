@@ -278,7 +278,7 @@ class ScreendroidDesktopApp(ctk.CTk):
     MIN_WIDTH = 550
     MIN_HEIGHT = 510
 
-    def __init__(self, auto_start: bool = True):
+    def __init__(self, auto_start: bool = False):
         super().__init__(fg_color=C_BG)
         self.title(f"Screendroid v{APP_VERSION} ({GUI_CHANNEL_LABEL})")
         self.resizable(True, True)
@@ -1040,10 +1040,12 @@ class ScreendroidDesktopApp(ctk.CTk):
         if self._closing or self._dev_scan_inflight:
             return
         self._dev_scan_inflight = True
+        if not self._running:
+            self._dev_badge.configure(text="Buscando...", text_color=C_CYAN, fg_color=C_CYAN_SOFT)
 
         def _worker():
             try:
-                devices = host.scan_adb_devices(timeout=3.5)
+                devices = host.scan_adb_devices(timeout=6.0)
             except Exception:
                 devices = []
             finally:
@@ -1057,7 +1059,7 @@ class ScreendroidDesktopApp(ctk.CTk):
         if not self._running and not self._dev_scan_inflight:
             self._trigger_adb_scan_async(initial_scan=False)
         if not self._closing:
-            self.after(3000, self._periodic_device_scan)
+            self.after(2500, self._periodic_device_scan)
 
     def _apply_adb_devices(self, devices: list, initial_scan: bool):
         self._dev_scan_inflight = False
@@ -1070,9 +1072,12 @@ class ScreendroidDesktopApp(ctk.CTk):
             if not self._running:
                 self._selected_serial = None
             self._dev_badge.configure(text="Sin USB", text_color=C_MUTED, fg_color=C_CARD_INNER)
-            if initial_scan and self._initial_autostart_pending:
-                self._initial_autostart_pending = False
-                self.start_streaming()
+            if not self._running:
+                self._guide_lbl.configure(
+                    text="Conecta tu tablet por cable USB y activa la depuración USB.",
+                    text_color=C_CYAN_TEXT,
+                )
+            self._initial_autostart_pending = False
             return
 
         labels = []
@@ -1111,6 +1116,17 @@ class ScreendroidDesktopApp(ctk.CTk):
             )
             self._dev_menu.set(chosen_lbl)
             self._update_device_badge(current_match)
+            if not self._running:
+                if current_match.get("ready"):
+                    self._guide_lbl.configure(
+                        text=f"Dispositivo listo ({current_match['model']}). Pulsa Conectar tablet para iniciar.",
+                        text_color=C_GREEN,
+                    )
+                else:
+                    self._guide_lbl.configure(
+                        text=f"{current_match['model']}: {current_match['status_label']}. Revisa la pantalla de la tablet.",
+                        text_color=C_AMBER,
+                    )
         else:
             prompt_lbl = f"Elige 1 de {len(self._adb_devices)} dispositivos detectados..."
             self._dev_menu.configure(values=[prompt_lbl] + labels)
@@ -1120,13 +1136,13 @@ class ScreendroidDesktopApp(ctk.CTk):
             )
             if not self._running:
                 self._guide_lbl.configure(
-                    text="Varios Android detectados: elige en el selector cuál tablet usar y pulsa Conectar.",
+                    text="Varios Android detectados: selecciona en la lista cuál usar y pulsa Conectar.",
                     text_color=C_AMBER,
                 )
 
         if initial_scan and self._initial_autostart_pending:
             self._initial_autostart_pending = False
-            # Auto-start immediately if we isolated 1 device cleanly; pause gracefully if ambiguous (2+ ready)
+            # Only auto-start if explicit serial was pre-selected / isolated
             if self._selected_serial is not None:
                 self.after(150, self.start_streaming)
 
@@ -1256,12 +1272,20 @@ class ScreendroidDesktopApp(ctk.CTk):
     def start_streaming(self):
         if self._running or self._closing:
             return
-        if self._mode == "adb" and len(self._adb_devices) > 1 and not self._selected_serial:
-            self._guide_lbl.configure(
-                text="Selecciona tu dispositivo Android específico arriba antes de conectar.",
-                text_color=C_AMBER,
-            )
-            return
+        if self._mode == "adb":
+            if not self._adb_devices:
+                self._guide_lbl.configure(
+                    text="No se detectó ningún dispositivo Android USB. Conecta el cable y pulsa Detectar.",
+                    text_color=C_AMBER,
+                )
+                self._trigger_adb_scan_async(initial_scan=False)
+                return
+            if len(self._adb_devices) > 1 and not self._selected_serial:
+                self._guide_lbl.configure(
+                    text="Selecciona tu dispositivo específico en la lista antes de conectar.",
+                    text_color=C_AMBER,
+                )
+                return
 
         try:
             port = int(self._port_var.get().strip() or "27183")
@@ -1976,7 +2000,7 @@ def main():
         host.main()
         return
 
-    auto_start = "--no-autostart" not in argv
+    auto_start = "--autostart" in argv
     try:
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("dark-blue")
