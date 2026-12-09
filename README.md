@@ -25,9 +25,11 @@
 
 ## Vista Previa
 
-### Interfaz Gráfica para Windows v1.1.3 (`ScreendroidHost.exe` Beta · Estable)
+### Pestaña OSD Lateral Translúcida y Menú Desplegable en Pantalla
 <p align="center">
-  <img src="docs/screendroid_host_v113.png" width="55%" alt="Screendroid v1.1.3 - Interfaz gráfica para Windows con telemetría en vivo, 5.6 ms de latencia, reinicio de búfer y selector aislado de dispositivo Android" />
+  <img src="docs/osd_tab_v111.png" width="46%" alt="Screendroid - Pestaña OSD casi transparente acoplada al borde medio derecho" />
+  &nbsp;&nbsp;
+  <img src="docs/osd_menu_v111.png" width="46%" alt="Screendroid - Panel OSD desplegado con telemetría y controles en vivo" />
 </p>
 
 ### Interfaz Android (Conexión, Ajustes y Guía Integrada)
@@ -39,14 +41,12 @@
   <img src="docs/app_guide_v111.png" width="30%" alt="Screendroid - Guía multiplataforma y exportador del script PC" />
 </p>
 
-### Pestaña OSD Lateral Translúcida y Menú Desplegable en Pantalla
+### Interfaz Gráfica para Windows v1.1.3 (`ScreendroidHost.exe` Beta · Estable)
 <p align="center">
-  <img src="docs/osd_tab_v111.png" width="46%" alt="Screendroid - Pestaña OSD casi transparente acoplada al borde medio derecho" />
-  &nbsp;&nbsp;
-  <img src="docs/osd_menu_v111.png" width="46%" alt="Screendroid - Panel OSD desplegado con telemetría y controles en vivo" />
+  <img src="docs/screendroid_host_v113.png" width="55%" alt="Screendroid v1.1.3 - Interfaz gráfica para Windows con telemetría en vivo, 5.6 ms de latencia, reinicio de búfer y selector aislado de dispositivo Android" />
 </p>
 
-### Consola del Host PC en Ejecución (60.0 FPS + Audio WASAPI y Vol.Win Sync)
+### Consola del Host PC en Ejecución (la terminal)
 <p align="center">
   <img src="docs/host_console_v111.png" width="90%" alt="Consola Windows PowerShell ejecutando Screendroid Host a 60.0 FPS con audio WASAPI loopback y Vol.Win Sync" />
 </p>
