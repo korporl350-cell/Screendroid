@@ -100,7 +100,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r pc_host/requirements-win-build.txt
           @'
-          import PyInstaller, customtkinter, tkinter, mss, pynput, pyaudiowpatch, numpy, cv2
+          import PyInstaller, customtkinter, tkinter, mss, pynput, pyaudiowpatch, numpy, cv2, pystray
           from PIL import Image, ImageDraw, ImageTk, _tkinter_finder
           print("Dependencias verificadas | PyInstaller:", PyInstaller.__version__, "| CTk:", customtkinter.__version__)
           '@ | python -B -
@@ -178,6 +178,8 @@ jobs:
             --hidden-import pynput.mouse._win32 `
             --hidden-import pynput.keyboard._win32 `
             --hidden-import mss.windows `
+            --hidden-import pystray `
+            --hidden-import pystray._win32 `
             --hidden-import pyaudiowpatch `
             --hidden-import cv2 `
             --hidden-import numpy `
@@ -238,6 +240,8 @@ jobs:
             -or -not $smoke.protocol_ok `
             -or -not $smoke.private_adb_ok `
             -or -not $smoke.aoa_filter_ok `
+            -or -not $smoke.pystray_ok `
+            -or -not $smoke.stream_priority_ok `
             -or ($smoke.version -ne $expectedVer) `
             -or $null -eq $smoke.ctk_version `
             -or $null -eq $smoke.tkinter_version

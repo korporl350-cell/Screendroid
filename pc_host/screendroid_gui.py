@@ -26,6 +26,11 @@ import traceback
 
 import customtkinter as ctk
 
+try:
+    import pystray
+except Exception:
+    pystray = None
+
 # Locate usb_display_host.py both from source tree and inside PyInstaller bundle
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO_ASSETS_HOST = os.path.abspath(
@@ -118,6 +123,49 @@ def _round_image_corners(pil_img, radius: int):
     combined = Image.composite(existing_alpha, Image.new("L", size, 0), mask)
     out.putalpha(combined)
     return out
+
+
+def _build_tray_pil_image():
+    """Loads the app icon for the Windows notification area, with a crisp vector fallback."""
+    from PIL import Image, ImageDraw
+    ico_path = _find_asset("screendroid.ico")
+    if ico_path:
+        try:
+            with Image.open(ico_path) as im:
+                return im.convert("RGBA").resize((64, 64), Image.LANCZOS)
+        except Exception:
+            pass
+    img = Image.new("RGBA", (64, 64), (7, 12, 18, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((4, 4, 59, 59), radius=14, fill=(10, 32, 46, 255), outline=(0, 229, 255, 255), width=4)
+    draw.rounded_rectangle((14, 18, 49, 44), radius=5, fill=(0, 229, 255, 255))
+    draw.rectangle((26, 46, 37, 51), fill=(34, 229, 139, 255))
+    return img
+
+
+def _acquire_single_instance_mutex(name: str = "Local\\ScreendroidHost_SingleInstance_v1"):
+    """Returns (handle, already_running). Keeps Windows from launching duplicate GUI hosts."""
+    if sys.platform != "win32":
+        return (None, False)
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.SetLastError(0)
+        handle = k32.CreateMutexW(None, False, name)
+        last_err = k32.GetLastError()
+        if not handle:
+            return (None, False)
+        return (handle, last_err == 183)  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return (None, False)
+
+
+def _release_single_instance_mutex(handle):
+    if sys.platform != "win32" or not handle:
+        return
+    try:
+        ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
 
 
 def _humanize_wait_message(raw: str, mode: str) -> str:
@@ -222,10 +270,11 @@ class MiniFpsWave(tk.Canvas):
         self._target = 60.0
         self.bind("<Configure>", lambda _e: self.redraw())
 
-    def push(self, fps: float, target: float):
+    def push(self, fps: float, target: float, redraw: bool = True):
         self._samples.append(max(0.0, float(fps)))
         self._target = max(15.0, float(target))
-        self.redraw()
+        if redraw:
+            self.redraw()
 
     def clear(self, target: float = None):
         self._samples.clear()
@@ -296,7 +345,18 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._running = False
         self._closing = False
         self._adb_cleaned = False
-        self._status_code = "idle"  # idle | waiting | connecting | live
+        self._in_tray = False
+        self._tray_icon = None
+        self._tray_notified = False
+        self._suppress_tray_until = 0.0
+        self._last_tray_title = ""
+        self._latest_stats = None
+        self._last_kpi_cache = {}
+        self._last_status_fps = 0.0
+        self._poll_job = None
+        self._pulse_job = None
+        self._scan_job = None
+        self._status_code = "idle"  # idle | waiting | connecting | reconnecting | live
         self._pulse = True
         self._adv_open = False
         self._log_window = None
@@ -346,6 +406,8 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._bind_shortcuts()
         _apply_windows_dark_titlebar(self)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if pystray is not None and sys.platform == "win32":
+            self.bind("<Unmap>", self._on_window_unmap)
         atexit.register(self._atexit_kill_adb)
 
         # Quick initial hardware + isolated ADB device scan
@@ -357,9 +419,9 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._fit_window_to_content(center=True)
         self.after(60, lambda: self._fit_window_to_content(center=False))
 
-        self.after(90, self._poll_events)
-        self.after(700, self._tick_pulse)
-        self.after(3000, self._periodic_device_scan)
+        self._poll_job = self.after(120, self._poll_events)
+        self._pulse_job = self.after(750, self._tick_pulse)
+        self._scan_job = self.after(3000, self._periodic_device_scan)
 
     def _window_scaling(self) -> float:
         try:
@@ -1168,12 +1230,14 @@ class ScreendroidDesktopApp(ctk.CTk):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _periodic_device_scan(self):
+        self._scan_job = None
         if self._closing:
             return
         if not self._running and not self._dev_scan_inflight:
             self._trigger_adb_scan_async(initial_scan=False)
         if not self._closing:
-            self.after(2500, self._periodic_device_scan)
+            interval = 6000 if self._in_tray else 2500
+            self._scan_job = self.after(interval, self._periodic_device_scan)
 
     def _apply_adb_devices(self, devices: list, initial_scan: bool):
         self._dev_scan_inflight = False
@@ -1527,6 +1591,7 @@ class ScreendroidDesktopApp(ctk.CTk):
                 pass
 
     def _poll_events(self):
+        self._poll_job = None
         if self._closing:
             return
         for _ in range(36):
@@ -1536,7 +1601,8 @@ class ScreendroidDesktopApp(ctk.CTk):
                 break
             self._handle_event(ev_type, data)
         if not self._closing:
-            self.after(90, self._poll_events)
+            interval = 250 if self._in_tray else (100 if self._running else 180)
+            self._poll_job = self.after(interval, self._poll_events)
 
     def _format_res_subtitle(self, mon: int, stream_w: int, stream_h: int) -> str:
         tw, th = self._tablet_size
@@ -1546,9 +1612,203 @@ class ScreendroidDesktopApp(ctk.CTk):
 
     def _apply_latency_tile(self, latency_ms, dropped: int = 0):
         self._last_latency_ms = latency_ms
+        if self._in_tray:
+            return
         val_txt, sub_txt, col = _format_latency_badge(latency_ms, dropped=dropped)
+        key = (val_txt, sub_txt, col)
+        if self._last_kpi_cache.get("lat") == key:
+            return
+        self._last_kpi_cache["lat"] = key
         self._lat_val.configure(text=val_txt, text_color=col)
         self._lat_sub.configure(text=sub_txt)
+
+    def _render_stats_tiles(self, data: dict, redraw_wave: bool = True):
+        fps = float(data.get("fps", 0.0))
+        mbps = float(data.get("mbps", 0.0))
+        w = int(data.get("width", 0))
+        h = int(data.get("height", 0))
+        mon = int(data.get("monitor", self._active_monitor))
+        target = int(data.get("target_fps", self._target_fps))
+        codec = data.get("codec", self._codec_name)
+        dropped = int(data.get("dropped", 0))
+
+        fps_col = C_GREEN if fps >= target * 0.85 else (C_CYAN if fps >= target * 0.6 else C_AMBER)
+        fps_txt = f"{fps:.1f}"
+        fps_sub_txt = f"Objetivo {target}"
+        if self._last_kpi_cache.get("fps") != (fps_txt, fps_col, fps_sub_txt):
+            self._last_kpi_cache["fps"] = (fps_txt, fps_col, fps_sub_txt)
+            self._fps_val.configure(text=fps_txt, text_color=fps_col)
+            self._fps_sub.configure(text=fps_sub_txt)
+
+        res_txt = f"{w}×{h}"
+        res_sub_txt = self._format_res_subtitle(mon, w, h)
+        if self._last_kpi_cache.get("res") != (res_txt, res_sub_txt):
+            self._last_kpi_cache["res"] = (res_txt, res_sub_txt)
+            self._res_val.configure(text=res_txt)
+            self._res_sub.configure(text=res_sub_txt)
+
+        mbps_txt = f"{mbps:.1f}"
+        mbps_sub_txt = "Compacto" if codec == "H264" else "Rápido"
+        if self._last_kpi_cache.get("mbps") != (mbps_txt, mbps_sub_txt):
+            self._last_kpi_cache["mbps"] = (mbps_txt, mbps_sub_txt)
+            self._mbps_val.configure(text=mbps_txt)
+            self._mbps_sub.configure(text=mbps_sub_txt)
+
+        if "latency_ms" in data:
+            self._apply_latency_tile(data.get("latency_ms"), dropped=dropped)
+        if redraw_wave:
+            self._wave.redraw()
+
+    def _tray_status_label(self) -> str:
+        if self._status_code == "live":
+            return f"Conectado · {self._last_status_fps:.0f} FPS"
+        if self._status_code == "reconnecting":
+            return "Reconectando señal USB..."
+        if self._status_code == "connecting":
+            return "Iniciando transmisión..."
+        if self._status_code == "waiting":
+            return "Buscando tablet..."
+        return "Listo (en reposo)"
+
+    def _update_tray_tooltip(self):
+        icon = self._tray_icon
+        if icon is None or not self._in_tray:
+            return
+        title = f"Screendroid v{APP_VERSION} — {self._tray_status_label()}"
+        if title != self._last_tray_title:
+            self._last_tray_title = title
+            try:
+                icon.title = title[:127]
+            except Exception:
+                pass
+
+    def _ensure_tray_icon(self):
+        if pystray is None or sys.platform != "win32":
+            return None
+        if self._tray_icon is not None:
+            return self._tray_icon
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem(
+                    "Abrir Screendroid",
+                    lambda _icon, _item: self.after(0, self._restore_from_tray),
+                    default=True,
+                ),
+                pystray.MenuItem(lambda _item: self._tray_status_label(), None, enabled=False),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    lambda _item: "Detener" if self._running else "Conectar tablet",
+                    lambda _icon, _item: self.after(
+                        0, self.stop_streaming if self._running else self.start_streaming
+                    ),
+                ),
+                pystray.MenuItem(
+                    "Reiniciar búfer",
+                    lambda _icon, _item: self.after(0, self._action_reset_buffer),
+                    enabled=lambda _item: self._running and self._status_code in ("live", "connecting"),
+                ),
+                pystray.MenuItem(
+                    "Audio PC",
+                    lambda _icon, _item: self.after(0, self._tray_toggle_audio),
+                    checked=lambda _item: bool(self._audio_var.get()),
+                ),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    "Salir",
+                    lambda _icon, _item: self.after(0, self._on_close),
+                ),
+            )
+            icon = pystray.Icon(
+                "ScreendroidHost",
+                _build_tray_pil_image(),
+                f"Screendroid v{APP_VERSION}",
+                menu,
+            )
+            icon.run_detached()
+            self._tray_icon = icon
+            return icon
+        except Exception:
+            return None
+
+    def _tray_toggle_audio(self):
+        self._audio_var.set(not bool(self._audio_var.get()))
+        self._action_toggle_audio()
+
+    def _stop_tray_icon(self):
+        icon = self._tray_icon
+        self._tray_icon = None
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                pass
+
+    def _on_window_unmap(self, event):
+        if (
+            self._closing
+            or self._in_tray
+            or event.widget is not self
+            or time.monotonic() < self._suppress_tray_until
+        ):
+            return
+        try:
+            if self.state() == "iconic":
+                self._hide_to_tray()
+        except Exception:
+            pass
+
+    def _hide_to_tray(self):
+        if self._closing or self._in_tray:
+            return
+        icon = self._ensure_tray_icon()
+        if icon is None:
+            return
+        self._in_tray = True
+        try:
+            self.withdraw()
+        except Exception:
+            self._in_tray = False
+            return
+        try:
+            icon.visible = True
+        except Exception:
+            pass
+        self._update_tray_tooltip()
+        if not self._tray_notified:
+            self._tray_notified = True
+            try:
+                icon.notify(
+                    "Screendroid sigue en segundo plano junto al reloj. Haz clic en el icono para restaurar.",
+                    f"Screendroid v{APP_VERSION}",
+                )
+            except Exception:
+                pass
+
+    def _restore_from_tray(self):
+        if self._closing:
+            return
+        self._suppress_tray_until = time.monotonic() + 0.35
+        self._in_tray = False
+        icon = self._tray_icon
+        if icon is not None:
+            try:
+                icon.visible = False
+            except Exception:
+                pass
+        try:
+            self.deiconify()
+            self.state("normal")
+            self.lift()
+            self.focus_force()
+            _apply_windows_dark_titlebar(self)
+        except Exception:
+            pass
+        if self._latest_stats is not None and self._running:
+            self._last_kpi_cache.clear()
+            self._render_stats_tiles(self._latest_stats, redraw_wave=True)
+        else:
+            self._wave.redraw()
+        self._set_status(self._status_code, self._guide_lbl.cget("text"))
 
     def _handle_event(self, ev_type: str, data: dict):
         if ev_type == "adb_devices":
@@ -1593,26 +1853,19 @@ class ScreendroidDesktopApp(ctk.CTk):
 
         elif ev_type == "stats":
             fps = float(data.get("fps", 0.0))
-            mbps = float(data.get("mbps", 0.0))
-            w = int(data.get("width", 0))
-            h = int(data.get("height", 0))
             mon = int(data.get("monitor", self._active_monitor))
             target = int(data.get("target_fps", self._target_fps))
             codec = data.get("codec", self._codec_name)
             dropped = int(data.get("dropped", 0))
             self._last_dropped = dropped
-
+            self._last_status_fps = fps
+            self._latest_stats = dict(data)
             self._active_monitor = mon
-            fps_col = C_GREEN if fps >= target * 0.85 else (C_CYAN if fps >= target * 0.6 else C_AMBER)
-            self._fps_val.configure(text=f"{fps:.1f}", text_color=fps_col)
-            self._fps_sub.configure(text=f"Objetivo {target}")
-            self._res_val.configure(text=f"{w}×{h}")
-            self._res_sub.configure(text=self._format_res_subtitle(mon, w, h))
-            self._mbps_val.configure(text=f"{mbps:.1f}")
-            self._mbps_sub.configure(text="Compacto" if codec == "H264" else "Rápido")
-            if "latency_ms" in data:
-                self._apply_latency_tile(data.get("latency_ms"), dropped=dropped)
-            self._wave.push(fps, target)
+
+            # Always record waveform sample, but skip expensive Tk canvas redraws while hidden in tray
+            self._wave.push(fps, target, redraw=not self._in_tray)
+            if not self._in_tray:
+                self._render_stats_tiles(data, redraw_wave=False)
 
             if codec != self._codec_name:
                 self._codec_name = codec
@@ -1622,6 +1875,8 @@ class ScreendroidDesktopApp(ctk.CTk):
             if self._status_code != "live" or self._last_banner_monitor != mon:
                 self._last_banner_monitor = mon
                 self._set_status("live", f"Transmitiendo Pantalla {mon} en tu tablet.")
+            else:
+                self._update_tray_tooltip()
             self._set_flush_enabled(True)
 
         elif ev_type == "buffer_reset":
@@ -1750,6 +2005,9 @@ class ScreendroidDesktopApp(ctk.CTk):
 
     def _reset_tiles(self):
         self._last_dropped = 0
+        self._last_status_fps = 0.0
+        self._latest_stats = None
+        self._last_kpi_cache.clear()
         self._fps_val.configure(text="--", text_color=C_CYAN)
         self._fps_sub.configure(text=f"Objetivo {self._target_fps}")
         self._res_val.configure(text="--")
@@ -1791,20 +2049,24 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._status_text.configure(text="Listo", text_color=C_MUTED)
             self._hero.configure(border_color=C_BORDER_IDLE)
             self._guide_lbl.configure(text=message, text_color=C_MUTED)
+        self._update_tray_tooltip()
 
     def _tick_pulse(self):
+        self._pulse_job = None
         if self._closing:
             return
-        self._pulse = not self._pulse
-        if self._status_code == "live":
-            self._status_dot.configure(text_color=C_GREEN if self._pulse else "#0D6A42")
-        elif self._status_code == "connecting":
-            self._status_dot.configure(text_color=C_CYAN if self._pulse else "#0E6B7D")
-        elif self._status_code == "reconnecting":
-            self._status_dot.configure(text_color=C_AMBER if self._pulse else "#7A520B")
-        elif self._status_code == "waiting":
-            self._status_dot.configure(text_color=C_AMBER if self._pulse else "#75520F")
-        self.after(700, self._tick_pulse)
+        if not self._in_tray:
+            self._pulse = not self._pulse
+            if self._status_code == "live":
+                self._status_dot.configure(text_color=C_GREEN if self._pulse else "#0D6A42")
+            elif self._status_code == "connecting":
+                self._status_dot.configure(text_color=C_CYAN if self._pulse else "#0E6B7D")
+            elif self._status_code == "reconnecting":
+                self._status_dot.configure(text_color=C_AMBER if self._pulse else "#7A520B")
+            elif self._status_code == "waiting":
+                self._status_dot.configure(text_color=C_AMBER if self._pulse else "#75520F")
+        interval = 1500 if self._in_tray else 750
+        self._pulse_job = self.after(interval, self._tick_pulse)
 
     def _sync_main_button(self):
         if self._running:
@@ -1990,19 +2252,32 @@ class ScreendroidDesktopApp(ctk.CTk):
             except Exception:
                 pass
 
+    def _cancel_scheduled_jobs(self):
+        for attr in ("_poll_job", "_pulse_job", "_scan_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
     def _on_close(self):
         if self._closing:
             return
         self._closing = True
+        self._cancel_scheduled_jobs()
+        self._stop_tray_icon()
         if self._state is not None:
             self._state.stop_requested = True
         try:
-            self._guide_lbl.configure(
-                text=f"Cerrando Screendroid y deteniendo ADB privado (:{self._adb_server_port})...",
-                text_color=C_AMBER,
-            )
-            self._main_btn.configure(state="disabled")
-            self._set_flush_enabled(False)
+            if not self._in_tray:
+                self._guide_lbl.configure(
+                    text=f"Cerrando Screendroid y deteniendo ADB privado (:{self._adb_server_port})...",
+                    text_color=C_AMBER,
+                )
+                self._main_btn.configure(state="disabled")
+                self._set_flush_enabled(False)
         except Exception:
             pass
         self._wait_shutdown(time.monotonic() + 2.5)
@@ -2014,6 +2289,7 @@ class ScreendroidDesktopApp(ctk.CTk):
                 return
             except Exception:
                 pass
+        self._stop_tray_icon()
         if not self._adb_cleaned:
             self._adb_cleaned = True
             try:
@@ -2162,6 +2438,13 @@ def _run_smoke_test(out_path: str) -> int:
     ch340_blocked = not host.is_safe_aoa_probe_candidate(0x1A86, 0x7523, 0)[0]
     aoa_filter_ok = esp_blocked and cp210x_blocked and ch340_blocked
     private_adb_ok = host.resolve_private_adb_port() != 5037 and ("--adb-port" in help_text)
+    pystray_ok = (pystray is not None) if (is_frozen and sys.platform == "win32") else True
+    stream_priority_ok = False
+    try:
+        with host.WindowsStreamPriority():
+            stream_priority_ok = True
+    except Exception:
+        stream_priority_ok = False
 
     checks = {
         "has_ctk": bool(getattr(ctk, "__version__", None)),
@@ -2175,6 +2458,8 @@ def _run_smoke_test(out_path: str) -> int:
         "has_serial_flag": "--serial" in help_text,
         "private_adb_ok": private_adb_ok,
         "aoa_filter_ok": aoa_filter_ok,
+        "pystray_ok": pystray_ok,
+        "stream_priority_ok": stream_priority_ok,
         "humanizer_ok": human_ok,
         "adb_parser_ok": multi_ok,
         "latency_ok": lat_ok,
@@ -2215,6 +2500,19 @@ def main():
         return
 
     auto_start = "--autostart" in argv
+    mutex_handle, already_running = _acquire_single_instance_mutex()
+    if already_running:
+        msg = (
+            "Screendroid ya está ejecutándose en segundo plano.\n\n"
+            "Busca su icono en la bandeja del sistema (al lado de la hora) para volver a abrirlo."
+        )
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.user32.MessageBoxW(0, msg, f"Screendroid v{APP_VERSION}", 0x40)
+            except Exception:
+                pass
+        _release_single_instance_mutex(mutex_handle)
+        return
     try:
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("dark-blue")
@@ -2223,6 +2521,8 @@ def main():
     except Exception as exc:
         _show_fatal_startup_error(exc)
         sys.exit(1)
+    finally:
+        _release_single_instance_mutex(mutex_handle)
 
 
 if __name__ == "__main__":

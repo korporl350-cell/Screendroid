@@ -10,6 +10,8 @@ Todos los cambios relevantes de **Screendroid** (KorCore Sym) se documentan en e
 - **Serial fijado persistente y reconexión rápida estricta**: la GUI recuerda la tablet favorita en `host_config.json`, nunca cambia silenciosamente a otro teléfono conectado si la tablet cae, y reconecta en ráfagas (`0.25s → 0.5s → 1.0s → 1.5s`) únicamente al mismo serial fijado.
 - **Controles de aislamiento en Windows GUI**: indicador `ADB :<puerto>`, botón **Olvidar** dispositivo fijado, resumen de aislamiento y botón **Reiniciar ADB privado** en *Opciones avanzadas*.
 - **Ventana de gracia de 8 segundos en Android**: ante microcortes USB, `StreamSessionManager` silencia audio/micrófono y conserva el último cuadro en el `SurfaceView` con un aviso sutil **Reconectando señal USB…**, reanudando al instante cuando regresa el enlace.
+- **Bandeja del sistema en Windows (`pystray`)**: al minimizar `ScreendroidHost.exe`, la ventana se oculta de la barra de tareas y queda en segundo plano junto al reloj con menú rápido (*Abrir, Conectar/Detener, Reiniciar búfer, Audio PC, Salir*) y tooltip de estado/FPS en vivo.
+- **Menor lag y mayor estabilidad en Windows**: nueva clase `WindowsStreamPriority` (`ABOVE_NORMAL_PRIORITY_CLASS`, desactivación de ahorro/throttling EcoQoS y cambio de hilo GIL a `1 ms` durante la transmisión), caché de etiquetas KPI, pausa de animaciones/gráfico FPS al estar minimizado y bloqueo de instancia única.
 - **Desactivación de inicio automático accidental**: la GUI de Windows solo arranca la transmisión automáticamente si se pasa `--autostart`, y mejora la detección de dispositivos (`unauthorized` / `no permissions`).
 
 ---

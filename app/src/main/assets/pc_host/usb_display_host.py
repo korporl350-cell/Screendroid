@@ -125,6 +125,109 @@ class WindowsHighResTimer:
             self.active = False
 
 
+class WindowsStreamPriority:
+    """
+    Prevents Windows from throttling Screendroid when minimized to the system tray
+    or unfocused (sets ABOVE_NORMAL priority, disables EcoQoS power throttling,
+    and lowers Python GIL switch interval to 1ms for smoother multi-thread A/V).
+    """
+
+    ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+    PROCESS_POWER_THROTTLING = 4
+    POWER_THROTTLING_CURRENT_VERSION = 1
+    POWER_THROTTLING_EXECUTION_SPEED = 0x1
+
+    def __init__(self, switch_interval: float = 0.001):
+        self.switch_interval = float(switch_interval)
+        self._prev_switch_interval = None
+        self._prev_priority = None
+        self._throttling_disabled = False
+
+    def __enter__(self):
+        try:
+            self._prev_switch_interval = sys.getswitchinterval()
+            if self.switch_interval < self._prev_switch_interval:
+                sys.setswitchinterval(self.switch_interval)
+        except Exception:
+            self._prev_switch_interval = None
+
+        if sys.platform == "win32":
+            try:
+                k32 = ctypes.windll.kernel32
+                handle = k32.GetCurrentProcess()
+                prev = k32.GetPriorityClass(handle)
+                if prev and prev != self.ABOVE_NORMAL_PRIORITY_CLASS:
+                    if k32.SetPriorityClass(handle, self.ABOVE_NORMAL_PRIORITY_CLASS):
+                        self._prev_priority = prev
+            except Exception:
+                pass
+            try:
+                class _POWER_THROTTLING_STATE(ctypes.Structure):
+                    _fields_ = [
+                        ("Version", wintypes.DWORD),
+                        ("ControlMask", wintypes.DWORD),
+                        ("StateMask", wintypes.DWORD),
+                    ]
+
+                state = _POWER_THROTTLING_STATE(
+                    self.POWER_THROTTLING_CURRENT_VERSION,
+                    self.POWER_THROTTLING_EXECUTION_SPEED,
+                    0,  # StateMask=0 disables execution-speed throttling / EcoQoS
+                )
+                k32 = ctypes.windll.kernel32
+                if k32.SetProcessInformation(
+                    k32.GetCurrentProcess(),
+                    self.PROCESS_POWER_THROTTLING,
+                    ctypes.byref(state),
+                    ctypes.sizeof(state),
+                ):
+                    self._throttling_disabled = True
+            except Exception:
+                pass
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if sys.platform == "win32":
+            if self._throttling_disabled:
+                try:
+                    class _POWER_THROTTLING_STATE(ctypes.Structure):
+                        _fields_ = [
+                            ("Version", wintypes.DWORD),
+                            ("ControlMask", wintypes.DWORD),
+                            ("StateMask", wintypes.DWORD),
+                        ]
+
+                    restore = _POWER_THROTTLING_STATE(
+                        self.POWER_THROTTLING_CURRENT_VERSION,
+                        0,
+                        0,
+                    )
+                    k32 = ctypes.windll.kernel32
+                    k32.SetProcessInformation(
+                        k32.GetCurrentProcess(),
+                        self.PROCESS_POWER_THROTTLING,
+                        ctypes.byref(restore),
+                        ctypes.sizeof(restore),
+                    )
+                except Exception:
+                    pass
+                self._throttling_disabled = False
+            if self._prev_priority:
+                try:
+                    k32 = ctypes.windll.kernel32
+                    k32.SetPriorityClass(k32.GetCurrentProcess(), self._prev_priority)
+                except Exception:
+                    pass
+                self._prev_priority = None
+
+        if self._prev_switch_interval is not None:
+            try:
+                sys.setswitchinterval(self._prev_switch_interval)
+            except Exception:
+                pass
+            self._prev_switch_interval = None
+
+
 # --- Windows Cursor & Display Mode Helpers ---
 
 if sys.platform == "win32":
@@ -4083,7 +4186,7 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
     last_wait_msg = None
     ever_connected = False
     reconnect_attempt = 0
-    with WindowsHighResTimer(1):
+    with WindowsHighResTimer(1), WindowsStreamPriority():
         while not state.stop_requested:
             raw_transport = None
             adb_binding = None

@@ -113,6 +113,8 @@ def main() -> int:
         "- **Servidor ADB privado y aislado (`5039–5049`)**: no toca ni cierra el servidor ADB global (`5037`) de IDEs ni otros teléfonos.\n"
         "- **Protección USB Directo (AOA)**: bloquea sondas hacia ESP32, CP210x, CH340, FTDI, HID, audio y hubs USB.\n"
         "- **Serial fijado persistente y reconexión rápida estricta** al mismo dispositivo (con botones **Olvidar** y **Reiniciar ADB privado**).\n"
+        "- **Bandeja del sistema al minimizar**: se oculta junto al reloj con menú rápido (*Abrir, Conectar/Detener, Reiniciar búfer, Audio PC, Salir*) y ahorro de CPU/GPU.\n"
+        "- **Estabilidad y menor lag**: prioridad `ABOVE_NORMAL` sin *throttling* EcoQoS, GIL a `1 ms` en vivo y protección de instancia única.\n"
         "- Telemetría en vivo de **FPS / resolución / Mbps / Latencia (ms)** y botón **`[B]`** para reinicio rápido del búfer H.264/MJPEG.\n"
         "- Ventana autoajustable y redimensionable en vivo con atajos `1-9, A, B, W, C, F, R`.\n"
         "- `adb.exe` integrado (no requiere instalar Python; modo consola disponible con `--cli`).\n"

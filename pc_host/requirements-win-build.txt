@@ -8,3 +8,4 @@ pyaudiowpatch>=0.2.12.6
 numpy>=1.26.4
 opencv-python-headless>=4.10.0
 PyTurboJPEG>=1.7.5
+pystray>=0.19.5
