@@ -36,7 +36,7 @@ def extract_version_from_gradle() -> str:
         m = re.search(r'versionName\s*=\s*"([^"]+)"', content)
         if m:
             return m.group(1).strip()
-    return "1.1.3"
+    return "1.2"
 
 
 def main() -> int:
@@ -110,14 +110,14 @@ def main() -> int:
     notes = (
         f"### Screendroid {tag}\n\n"
         "Incluye **ScreendroidHost.exe** para Windows x64 con **interfaz gráfica en Beta (estable hasta el momento)**:\n"
-        "- Telemetría en vivo de **FPS / resolución / Mbps / Latencia (ms)**.\n"
-        "- Botón y atajo de teclado **`[B]`** para **reinicio rápido del búfer H.264/MJPEG**.\n"
-        "- **Selector aislado de dispositivo Android (`-s serial`)** para multitarea USB sin colisiones.\n"
-        "- Limpieza automática con **`adb kill-server`** al cerrar la aplicación.\n"
+        "- **Servidor ADB privado y aislado (`5039–5049`)**: no toca ni cierra el servidor ADB global (`5037`) de IDEs ni otros teléfonos.\n"
+        "- **Protección USB Directo (AOA)**: bloquea sondas hacia ESP32, CP210x, CH340, FTDI, HID, audio y hubs USB.\n"
+        "- **Serial fijado persistente y reconexión rápida estricta** al mismo dispositivo (con botones **Olvidar** y **Reiniciar ADB privado**).\n"
+        "- Telemetría en vivo de **FPS / resolución / Mbps / Latencia (ms)** y botón **`[B]`** para reinicio rápido del búfer H.264/MJPEG.\n"
         "- Ventana autoajustable y redimensionable en vivo con atajos `1-9, A, B, W, C, F, R`.\n"
         "- `adb.exe` integrado (no requiere instalar Python; modo consola disponible con `--cli`).\n"
         "- Script de respaldo **usb_display_host.py**.\n"
-        "- APK Android **Screendroid-{tag}.apk** (modo **Estirar**, tacto corregido en **Llenar** y sincronización de búfer).\n\n"
+        f"- APK Android **Screendroid-{tag}.apk** (ventana de gracia de 8 s para reconexión USB sin perder el último cuadro, modo **Estirar** y tacto corregido en **Llenar**).\n\n"
         "> *Nota Windows:* Si SmartScreen muestra un aviso de editor desconocido la primera vez, "
         "pulsa *Más información -> Ejecutar de todas formas*."
     )

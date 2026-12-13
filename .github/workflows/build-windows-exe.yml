@@ -80,6 +80,11 @@ jobs:
               assert s == "TAB-1"
           cfg = h.pack_config(1, 1280, 800, 60, flush_decoder=True)
           assert (cfg[5] & h.FLAG_FLUSH_DECODER) != 0
+          assert h.DEFAULT_PRIVATE_ADB_PORT != 5037
+          assert not h.is_safe_aoa_probe_candidate(0x303A, 0x1001, iface_classes=[0x02])[0]
+          assert not h.is_safe_aoa_probe_candidate(0x10C4, 0xEA60, iface_classes=[0xFF])[0]
+          assert h.is_safe_aoa_probe_candidate(0x18D1, 0x2D01, iface_classes=[0xFF])[0]
+          assert h.is_safe_aoa_probe_candidate(0x04E8, 0x6860, iface_classes=[0xFF])[0]
 
           env_path = os.environ.get("GITHUB_ENV")
           if env_path:
@@ -231,6 +236,8 @@ jobs:
             -or -not $smoke.adb_parser_ok `
             -or -not $smoke.latency_ok `
             -or -not $smoke.protocol_ok `
+            -or -not $smoke.private_adb_ok `
+            -or -not $smoke.aoa_filter_ok `
             -or ($smoke.version -ne $expectedVer) `
             -or $null -eq $smoke.ctk_version `
             -or $null -eq $smoke.tkinter_version

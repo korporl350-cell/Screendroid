@@ -73,7 +73,7 @@ class PcGuideActivity : Activity() {
 
         tvOsGuideBody.text = when (index) {
             0 -> """
-                WINDOWS 10 / 11 — Monitor 2 por defecto y Modo Turbo (v1.1.3)
+                WINDOWS 10 / 11 — Monitor 2 por defecto y Modo Turbo (v1.2)
 
                 1. Activa un Monitor 2 real en Windows (obligatorio si solo ves tu pantalla):
                    • Si ya tienes un 2.º monitor o adaptador HDMI dummy: pulsa Win + P y elige "Extender".

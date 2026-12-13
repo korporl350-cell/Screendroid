@@ -39,6 +39,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     private lateinit var videoSurface: SurfaceView
     private lateinit var panelStandby: LinearLayout
     private lateinit var tvFpsOverlay: TextView
+    private lateinit var tvReconnectOverlay: TextView
     private lateinit var btnOsdToggle: Button
     private lateinit var panelOsd: ScrollView
     private lateinit var tvOsdTelemetry: TextView
@@ -163,6 +164,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         videoSurface = findViewById(R.id.video_surface)
         panelStandby = findViewById(R.id.panel_standby)
         tvFpsOverlay = findViewById(R.id.tv_fps_overlay)
+        tvReconnectOverlay = findViewById(R.id.tv_reconnect_overlay)
         btnOsdToggle = findViewById(R.id.btn_osd_toggle)
         panelOsd = findViewById(R.id.panel_osd)
         tvOsdTelemetry = findViewById(R.id.tv_osd_telemetry)
@@ -634,13 +636,19 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
     // --- StreamSessionManager.Listener ---
 
     override fun onStatusChanged(status: ConnectionStatus) {
+        val reconnecting = status.stage == ConnectionStage.RECONNECTING
         val streamingActive = status.stage == ConnectionStage.STREAMING ||
+            reconnecting ||
             status.codec != CodecType.NONE
         panelStandby.visibility = if (streamingActive) View.GONE else View.VISIBLE
         val desiredSurfaceVis = if (streamingActive) View.VISIBLE else View.GONE
         val surfaceBecameVisible = (videoSurface.visibility != View.VISIBLE && desiredSurfaceVis == View.VISIBLE)
         if (videoSurface.visibility != desiredSurfaceVis) {
             videoSurface.visibility = desiredSurfaceVis
+        }
+        val desiredReconnectVis = if (reconnecting) View.VISIBLE else View.GONE
+        if (tvReconnectOverlay.visibility != desiredReconnectVis) {
+            tvReconnectOverlay.visibility = desiredReconnectVis
         }
 
         val currentSettings = sessionManager.getSettings()
@@ -665,7 +673,9 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
         val audioOut = if (status.audioSampleRate > 0) "${status.audioSampleRate / 1000}kHz" else "OFF"
         val micState = if (status.micStreaming) "ON (${status.micSampleRate / 1000}kHz)" else "OFF"
         val panelHz = HighRefreshHelper.getCurrentRefreshHz(this)
-        val fpsLine = if (status.targetFps > 60) {
+        val fpsLine = if (reconnecting) {
+            "Estado: Reconectando señal USB…"
+        } else if (status.targetFps > 60) {
             "FPS: ${status.fps}/${status.targetFps} (${panelHz}Hz) · ${status.latencyMs} ms"
         } else {
             "FPS: ${status.fps} · Latencia: ${status.latencyMs} ms"
@@ -682,6 +692,9 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
     override fun onStreamActivated() {
         panelStandby.visibility = View.GONE
+        if (tvReconnectOverlay.visibility != View.GONE) {
+            tvReconnectOverlay.visibility = View.GONE
+        }
         if (videoSurface.visibility != View.VISIBLE) {
             videoSurface.visibility = View.VISIBLE
         }
@@ -690,6 +703,9 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback, StreamSessionManager
 
     override fun onStreamClosed() {
         panelStandby.visibility = View.VISIBLE
+        if (tvReconnectOverlay.visibility != View.GONE) {
+            tvReconnectOverlay.visibility = View.GONE
+        }
         if (videoSurface.visibility != View.GONE) {
             videoSurface.visibility = View.GONE
         }

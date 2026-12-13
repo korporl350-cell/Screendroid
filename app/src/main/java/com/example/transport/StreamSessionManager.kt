@@ -117,6 +117,15 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     @Volatile
     private var networkProbeRunning = false
 
+    @Volatile
+    private var explicitDisconnectInProgress = false
+
+    private val reconnectGraceRunnable = Runnable {
+        if (status.stage == ConnectionStage.RECONNECTING) {
+            completeDisconnectCleanup(reason = null)
+        }
+    }
+
     private val statsRefreshRunnable = object : Runnable {
         override fun run() {
             refreshNetworkAndStats()
@@ -194,33 +203,65 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     }
 
     fun stopAll() {
-        mainHandler.removeCallbacks(statsRefreshRunnable)
-        audioPlayer.stop()
-        audioCapturer.stop()
-        releaseDecoder()
-        transportController.stopAll()
-        updateStatus {
-            it.copy(
-                stage = ConnectionStage.IDLE,
-                transport = TransportType.NONE,
-                codec = CodecType.NONE,
-                fps = 0,
-                bitrateKbps = 0,
-                audioSampleRate = 0,
-                audioChannels = 0,
-                micStreaming = false,
-                micSampleRate = 0
-            )
+        explicitDisconnectInProgress = true
+        try {
+            cancelReconnectGrace()
+            mainHandler.removeCallbacks(statsRefreshRunnable)
+            audioPlayer.stop()
+            audioCapturer.stop()
+            releaseDecoder()
+            transportController.stopAll()
+            updateStatus {
+                it.copy(
+                    stage = ConnectionStage.IDLE,
+                    transport = TransportType.NONE,
+                    codec = CodecType.NONE,
+                    fps = 0,
+                    bitrateKbps = 0,
+                    audioSampleRate = 0,
+                    audioChannels = 0,
+                    micStreaming = false,
+                    micSampleRate = 0
+                )
+            }
+        } finally {
+            explicitDisconnectInProgress = false
         }
     }
 
     fun disconnectActiveStream() {
-        audioPlayer.stop()
-        audioCapturer.stop()
-        releaseDecoder()
-        transportController.stopAll()
-        startListening()
-        notifyStreamClosed()
+        explicitDisconnectInProgress = true
+        try {
+            cancelReconnectGrace()
+            audioPlayer.stop()
+            audioCapturer.stop()
+            releaseDecoder()
+            transportController.stopAll()
+            updateStatus {
+                it.copy(
+                    stage = ConnectionStage.LISTENING,
+                    transport = TransportType.NONE,
+                    codec = CodecType.NONE,
+                    videoWidth = 0,
+                    videoHeight = 0,
+                    fps = 0,
+                    bitrateKbps = 0,
+                    audioSampleRate = 0,
+                    audioChannels = 0,
+                    micStreaming = false,
+                    micSampleRate = 0,
+                    errorMessage = null
+                )
+            }
+            startListening()
+            notifyStreamClosed()
+        } finally {
+            explicitDisconnectInProgress = false
+        }
+    }
+
+    private fun cancelReconnectGrace() {
+        mainHandler.removeCallbacks(reconnectGraceRunnable)
     }
 
     fun handleAccessoryAttached(accessory: UsbAccessory) {
@@ -347,6 +388,10 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     // --- TransportController.Callbacks ---
 
     override fun onListeningStarted(port: Int) {
+        if (status.stage == ConnectionStage.RECONNECTING) {
+            // Keep the frozen frame and decoder alive during the reconnect grace window
+            return
+        }
         updateStatus {
             it.copy(
                 stage = ConnectionStage.LISTENING,
@@ -366,6 +411,7 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     }
 
     override fun onClientConnected(transport: TransportType, details: String?) {
+        cancelReconnectGrace()
         streamStartNs = System.nanoTime()
         updateStatus {
             it.copy(
@@ -397,6 +443,7 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                 transportController.sendPacket(DisplayProtocol.buildPongPacket(packet.timestampLo16))
             }
             DisplayProtocol.TYPE_CONFIG -> {
+                cancelReconnectGrace()
                 val cfg = DisplayProtocol.parseConfig(packet.payload, packet.length) ?: return
                 val effectiveCodec = resolveCodec(cfg.codec)
                 val forceFlush = (packet.flags and DisplayProtocol.FLAG_FLUSH_DECODER) != 0
@@ -416,7 +463,8 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                 notifyStreamActivated()
             }
             DisplayProtocol.TYPE_H264_NAL -> {
-                if (activeCodec != CodecType.H264) {
+                if (activeCodec != CodecType.H264 || status.stage != ConnectionStage.STREAMING) {
+                    cancelReconnectGrace()
                     configureDecoder(CodecType.H264, streamWidth, streamHeight)
                     updateStatus {
                         it.copy(
@@ -424,7 +472,8 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                             transport = transport,
                             codec = CodecType.H264,
                             videoWidth = streamWidth,
-                            videoHeight = streamHeight
+                            videoHeight = streamHeight,
+                            errorMessage = null
                         )
                     }
                     notifyStreamActivated()
@@ -434,7 +483,8 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                 dec?.decodeFrame(packet.payload, packet.length, packet.flags, ptsUs)
             }
             DisplayProtocol.TYPE_MJPEG_FRAME -> {
-                if (activeCodec != CodecType.MJPEG) {
+                if (activeCodec != CodecType.MJPEG || status.stage != ConnectionStage.STREAMING) {
+                    cancelReconnectGrace()
                     configureDecoder(CodecType.MJPEG, streamWidth, streamHeight)
                     updateStatus {
                         it.copy(
@@ -442,7 +492,8 @@ class StreamSessionManager private constructor(private val appContext: Context) 
                             transport = transport,
                             codec = CodecType.MJPEG,
                             videoWidth = streamWidth,
-                            videoHeight = streamHeight
+                            videoHeight = streamHeight,
+                            errorMessage = null
                         )
                     }
                     notifyStreamActivated()
@@ -495,28 +546,59 @@ class StreamSessionManager private constructor(private val appContext: Context) 
     }
 
     override fun onClientDisconnected(transport: TransportType, reason: String?) {
-        if (status.transport == transport || status.stage == ConnectionStage.STREAMING) {
+        if (explicitDisconnectInProgress) return
+        val currentStage = status.stage
+        if (currentStage == ConnectionStage.RECONNECTING) {
+            // Grace window already running; do not tear down the frozen frame or reset deadline
+            return
+        }
+        val wasStreaming = currentStage == ConnectionStage.STREAMING ||
+            (status.transport == transport && activeCodec != CodecType.NONE)
+        if (wasStreaming) {
+            // Stop audio/mic immediately, keep video decoder + surface + last frame intact for 8s
             audioPlayer.stop()
             audioCapturer.stop()
-            releaseDecoder()
             updateStatus {
                 it.copy(
-                    stage = ConnectionStage.LISTENING,
-                    transport = TransportType.NONE,
-                    codec = CodecType.NONE,
-                    videoWidth = 0,
-                    videoHeight = 0,
+                    stage = ConnectionStage.RECONNECTING,
                     fps = 0,
                     bitrateKbps = 0,
                     audioSampleRate = 0,
                     audioChannels = 0,
                     micStreaming = false,
                     micSampleRate = 0,
-                    errorMessage = reason
+                    errorMessage = null
                 )
             }
-            notifyStreamClosed()
+            cancelReconnectGrace()
+            mainHandler.postDelayed(reconnectGraceRunnable, RECONNECT_GRACE_MS)
+        } else if (status.transport == transport) {
+            completeDisconnectCleanup(reason)
         }
+    }
+
+    private fun completeDisconnectCleanup(reason: String?) {
+        cancelReconnectGrace()
+        audioPlayer.stop()
+        audioCapturer.stop()
+        releaseDecoder()
+        updateStatus {
+            it.copy(
+                stage = ConnectionStage.LISTENING,
+                transport = TransportType.NONE,
+                codec = CodecType.NONE,
+                videoWidth = 0,
+                videoHeight = 0,
+                fps = 0,
+                bitrateKbps = 0,
+                audioSampleRate = 0,
+                audioChannels = 0,
+                micStreaming = false,
+                micSampleRate = 0,
+                errorMessage = reason
+            )
+        }
+        notifyStreamClosed()
     }
 
     override fun onTransportError(message: String) {
@@ -608,7 +690,10 @@ class StreamSessionManager private constructor(private val appContext: Context) 
             )
         }
 
-        val probeIntervalMs = if (status.stage == ConnectionStage.STREAMING) 3000L else 1500L
+        val probeIntervalMs = if (
+            status.stage == ConnectionStage.STREAMING ||
+            status.stage == ConnectionStage.RECONNECTING
+        ) 3000L else 1500L
         if (now - lastNetworkProbeMs >= probeIntervalMs) {
             refreshNetworkInfoAsync(force = false)
         }
@@ -669,6 +754,7 @@ class StreamSessionManager private constructor(private val appContext: Context) 
 
     companion object {
         const val ACTION_USB_PERMISSION = "com.aistudio.usbdisplay.qkmvxr.USB_PERMISSION"
+        const val RECONNECT_GRACE_MS = 8000L
 
         @Volatile
         private var instance: StreamSessionManager? = null

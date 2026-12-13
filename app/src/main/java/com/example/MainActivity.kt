@@ -468,6 +468,10 @@ class MainActivity : Activity(), StreamSessionManager.Listener {
                 viewStatusDot.setBackgroundResource(R.drawable.bg_dot_green)
                 tvStatusTitle.text = getString(R.string.status_streaming)
             }
+            ConnectionStage.RECONNECTING -> {
+                viewStatusDot.setBackgroundResource(R.drawable.bg_dot_amber)
+                tvStatusTitle.text = getString(R.string.status_reconnecting)
+            }
             ConnectionStage.HANDSHAKING -> {
                 viewStatusDot.setBackgroundResource(R.drawable.bg_dot_cyan)
                 tvStatusTitle.text = getString(R.string.status_handshaking)

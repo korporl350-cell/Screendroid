@@ -16,6 +16,8 @@
     <string name="status_listening">Escuchando USB y red local</string>
     <string name="status_handshaking">Negociando flujo USB…</string>
     <string name="status_streaming">Monitor secundario activo</string>
+    <string name="status_reconnecting">Reconectando USB…</string>
+    <string name="reconnecting_overlay_msg">Reconectando señal USB…</string>
     <string name="status_idle">En reposo</string>
     <string name="status_error">Requiere atención</string>
 
@@ -83,7 +85,7 @@
     <string name="scale_mode_fill">Llenar (Recortar bordes)</string>
 
     <string name="section_about">Acerca de y Licencia</string>
-    <string name="about_version">Screendroid v1.1.3</string>
+    <string name="about_version">Screendroid v1.2</string>
     <string name="about_author">Autor / Empresa: KorCore Sym</string>
     <string name="about_license">Licencia: GNU General Public License v3.0 (GPLv3)</string>
     <string name="about_repo">Repositorio: https://github.com/korporl350-cell/Screendroid</string>

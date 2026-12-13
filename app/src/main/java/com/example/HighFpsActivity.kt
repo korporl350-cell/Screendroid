@@ -338,7 +338,9 @@ class HighFpsActivity : Activity(), StreamSessionManager.Listener {
 
     private fun updateLiveTelemetry(status: ConnectionStatus) {
         val panelHz = HighRefreshHelper.getCurrentRefreshHz(this)
-        if (status.stage == ConnectionStage.STREAMING || status.codec != CodecType.NONE) {
+        if (status.stage == ConnectionStage.RECONNECTING) {
+            tvHighFpsLive.text = "Reconectando USB… · ${status.codec.label} · ${status.videoWidth}x${status.videoHeight} · Panel $panelHz Hz"
+        } else if (status.stage == ConnectionStage.STREAMING || status.codec != CodecType.NONE) {
             val mbps = status.bitrateKbps / 1000f
             tvHighFpsLive.text = String.format(
                 Locale.US,

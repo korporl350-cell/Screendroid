@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Screendroid Host v1.1.3 (Multi-Core Turbo + Bulletproof WASAPI Audio Edition)
+Screendroid Host v1.2 (Isolated USB + Multi-Core Turbo + WASAPI Audio Edition)
 Autor    : KorCore Sym
 Licencia : GNU General Public License v3.0 (GPLv3)
 Repo     : https://github.com/korporl350-cell/Screendroid
@@ -950,16 +950,104 @@ class UdpTransport:
             pass
 
 
+# Strict USB safety filters so AOA probing never touches ESP32, UART bridges, or non-Android peripherals
+AOA_DENY_VIDS = {
+    0x303A: "Espressif ESP32",
+    0x10C4: "Silicon Labs CP210x",
+    0x1A86: "WCH CH340/CH9102",
+    0x0403: "FTDI USB-UART",
+    0x067B: "Prolific PL2303",
+    0x2341: "Arduino",
+    0x2A03: "Arduino",
+    0x0483: "STMicroelectronics STM32",
+    0x16C0: "Teensy / V-USB",
+    0x2E8A: "Raspberry Pi Pico",
+    0x1915: "Nordic Semiconductor",
+    0x0D28: "ARM CMSIS-DAP",
+}
+
+AOA_DENY_CLASSES = (0x01, 0x02, 0x03, 0x08, 0x09, 0x0A, 0x0E)
+
+AOA_ALLOW_ANDROID_VIDS = {
+    0x18D1,  # Google
+    0x04E8,  # Samsung
+    0x22B8,  # Motorola
+    0x0BB4,  # HTC
+    0x0FCE,  # Sony
+    0x1004,  # LG
+    0x12D1,  # Huawei
+    0x2717,  # Xiaomi
+    0x2A70,  # OnePlus
+    0x22D9,  # Oppo / Realme
+    0x2D95,  # Vivo
+    0x0B05,  # Asus
+    0x17EF,  # Lenovo
+    0x0502,  # Acer
+    0x19D2,  # ZTE
+    0x0421,  # Nokia / HMD
+    0x1949,  # Amazon
+    0x0E8D,  # MediaTek
+    0x1782,  # Spreadtrum / Unisoc
+    0x1F3A,  # Allwinner
+    0x2207,  # Rockchip
+    0x0955,  # Nvidia
+    0x2FB0,  # Nothing
+    0x05C6,  # Qualcomm
+}
+
+
+def is_safe_aoa_probe_candidate(
+    vid: int,
+    pid: int,
+    dev_class: int = 0,
+    iface_classes=(),
+    serial: str = None,
+    target_serial: str = None,
+) -> tuple:
+    """
+    Pure safety predicate deciding whether a USB device may receive AOA control transfers.
+    Returns (allowed: bool, reason: str). Never allows probing ESP32 / UART / HID / Hub devices.
+    """
+    vid = int(vid or 0)
+    pid = int(pid or 0)
+    dev_class = int(dev_class or 0)
+    if vid == AoaTransport.ACCESSORY_VID and pid in AoaTransport.ACCESSORY_PIDS:
+        if target_serial and (serial or "").strip() != target_serial.strip():
+            return False, f"Accesorio AOA con otro serial ({serial or 'desconocido'})"
+        return True, "already_aoa"
+
+    if vid in AOA_DENY_VIDS:
+        return False, f"Bloqueado VID 0x{vid:04X} ({AOA_DENY_VIDS[vid]})"
+
+    if dev_class in AOA_DENY_CLASSES:
+        return False, f"Bloqueada clase USB 0x{dev_class:02X}"
+
+    clean_ifaces = [int(c) for c in (iface_classes or ()) if c is not None]
+    if clean_ifaces and all(c in AOA_DENY_CLASSES for c in clean_ifaces):
+        return False, "Todas las interfaces USB son periféricos no-Android"
+
+    if target_serial:
+        if not serial or serial.strip() != target_serial.strip():
+            return False, "Serial USB no coincide con el equipo fijado"
+        return True, "pinned_serial_match"
+
+    if vid in AOA_ALLOW_ANDROID_VIDS:
+        return True, "android_vid_allowlist"
+
+    return False, f"VID 0x{vid:04X} fuera de la lista segura Android"
+
+
 class AoaTransport:
     ACCESSORY_VID = 0x18D1
     ACCESSORY_PIDS = (0x2D00, 0x2D01, 0x2D04, 0x2D05)
 
-    def __init__(self, target_serial: str = None):
+    def __init__(self, target_serial: str = None, blocked_log_callback=None):
         import usb.core
         import usb.util
         self.usb_core = usb.core
         self.usb_util = usb.util
         self.target_serial = (target_serial or "").strip() or None
+        self._blocked_log_callback = blocked_log_callback
         dev = self._find_or_switch_device()
         self.dev = dev
         if sys.platform != "win32":
@@ -981,28 +1069,78 @@ class AoaTransport:
             raise RuntimeError("Endpoints USB AOA no encontrados en el dispositivo")
         self.lock = threading.Lock()
 
-    def _matches_target_serial(self, dev) -> bool:
-        if not self.target_serial:
-            return True
+    def _safe_read_serial(self, dev):
         try:
             idx = getattr(dev, "iSerialNumber", 0)
             if not idx:
-                return False
+                return None
             serial = self.usb_util.get_string(dev, idx)
-            return bool(serial and serial.strip() == self.target_serial)
+            return serial.strip() if serial else None
         except Exception:
-            return False
+            return None
+
+    def _extract_iface_classes(self, dev) -> list:
+        classes = []
+        try:
+            cfg = dev.get_active_configuration()
+            for intf in cfg:
+                classes.append(getattr(intf, "bInterfaceClass", None))
+        except Exception:
+            pass
+        return classes
+
+    def _matches_target_serial(self, dev) -> bool:
+        if not self.target_serial:
+            return True
+        serial = self._safe_read_serial(dev)
+        return bool(serial and serial == self.target_serial)
+
+    def _log_blocked(self, vid: int, pid: int, reason: str):
+        msg = f"[AOA Seguro] Ignorado dispositivo USB 0x{vid:04X}:0x{pid:04X} ({reason})"
+        if self._blocked_log_callback is not None:
+            try:
+                self._blocked_log_callback(msg)
+            except Exception:
+                pass
+        else:
+            print(msg)
 
     def _find_or_switch_device(self):
+        # 1. Fast path: device is already in AOA mode
         for pid in self.ACCESSORY_PIDS:
             devs = list(self.usb_core.find(find_all=True, idVendor=self.ACCESSORY_VID, idProduct=pid))
             for d in devs:
                 if self._matches_target_serial(d):
                     return d
 
-        candidates = [d for d in self.usb_core.find(find_all=True) if d.bDeviceClass != 9]
-        if self.target_serial:
-            candidates = [d for d in candidates if self._matches_target_serial(d)]
+        # 2. Safe probe: NEVER send 0xC0/51 control transfers to ESP32, UART, HID, audio, or hubs
+        candidates = []
+        for d in self.usb_core.find(find_all=True):
+            vid = getattr(d, "idVendor", 0) or 0
+            pid = getattr(d, "idProduct", 0) or 0
+            dev_class = getattr(d, "bDeviceClass", 0) or 0
+            if dev_class == 9:
+                continue
+            # Filter VID/class BEFORE reading string descriptors from USB-UART chips
+            if vid in AOA_DENY_VIDS or dev_class in AOA_DENY_CLASSES:
+                self._log_blocked(vid, pid, AOA_DENY_VIDS.get(vid, f"clase USB 0x{dev_class:02X}"))
+                continue
+            iface_classes = self._extract_iface_classes(d)
+            serial = self._safe_read_serial(d) if self.target_serial else None
+            allowed, reason = is_safe_aoa_probe_candidate(
+                vid=vid,
+                pid=pid,
+                dev_class=dev_class,
+                iface_classes=iface_classes,
+                serial=serial,
+                target_serial=self.target_serial,
+            )
+            if not allowed:
+                if vid in AOA_DENY_VIDS or reason.startswith("Todas las interfaces"):
+                    self._log_blocked(vid, pid, reason)
+                continue
+            candidates.append(d)
+
         for d in candidates:
             try:
                 ver = d.ctrl_transfer(0xC0, 51, 0, 0, 2)
@@ -2116,12 +2254,19 @@ def start_backchannel_and_ping(transport, injector: TouchInjector, state: Monito
         threading.Thread(target=recv_loop, daemon=True).start()
 
     def ping_loop():
+        session_start_mono = time.perf_counter()
         while not state.stop_requested and not stop_event.is_set():
             time.sleep(0.5)
             if stop_event.is_set() or state.stop_requested:
                 break
             try:
                 now_mono = time.perf_counter()
+                with state.lock:
+                    last_pong = state.last_pong_mono
+                if last_pong >= session_start_mono and (now_mono - last_pong) > 4.5:
+                    print("[USB Aislado] Sin respuesta PONG por 4.5s; reconectando al mismo serial...")
+                    stop_event.set()
+                    break
                 ts_lo16 = int(time.time() * 1000) & 0xFFFF
                 with ping_lock:
                     while ts_lo16 in pending_pings:
@@ -2394,7 +2539,7 @@ def print_startup_banner():
  |_|\_\___/|_|   \____\___/|_|  \___| |____/ \__, |_| |_| |_|
                                              |___/
 ======================================================================
-  SCREENDROID HOST v1.1.3  |  Autor: KorCore Sym
+  SCREENDROID HOST v1.2  |  Autor: KorCore Sym
   Licencia : GNU General Public License v3.0 (GPLv3)
   Repo     : https://github.com/korporl350-cell/Screendroid
 ======================================================================
@@ -3473,25 +3618,207 @@ def parse_adb_devices_output(raw_text: str) -> list:
     return devices
 
 
-def scan_adb_devices(adb_bin: str = None, timeout: float = 6.0) -> list:
-    """Queries connected ADB devices safely with auto-retry if daemon was cold-starting."""
+# ---- Persistent Local Host Config & Private ADB Server Isolation ----
+DEFAULT_PRIVATE_ADB_PORT = 5039
+PRIVATE_ADB_PORT_RANGE = tuple(range(5039, 5050))
+RECONNECT_BACKOFF_SECONDS = (0.25, 0.5, 1.0, 1.5)
+
+_active_adb_server_port = None
+_adb_port_lock = threading.Lock()
+
+
+def get_host_config_path() -> str:
+    """Returns the per-user persistent config path for Screendroid host preferences."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("USERPROFILE") or os.path.expanduser("~")
+        return os.path.join(base, "Screendroid", "host_config.json")
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "screendroid", "host_config.json")
+
+
+def load_host_config(path: str = None) -> dict:
+    import json as _json
+    cfg_path = path or get_host_config_path()
+    defaults = {
+        "pinned_serial": None,
+        "pinned_model": None,
+        "preferred_adb_port": DEFAULT_PRIVATE_ADB_PORT,
+        "preferred_mode": "adb",
+    }
+    try:
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                raw = _json.load(fh)
+            if isinstance(raw, dict):
+                pinned = raw.get("pinned_serial")
+                defaults["pinned_serial"] = (str(pinned).strip() or None) if pinned else None
+                model = raw.get("pinned_model")
+                defaults["pinned_model"] = (str(model).strip() or None) if model else None
+                try:
+                    p = int(raw.get("preferred_adb_port", DEFAULT_PRIVATE_ADB_PORT))
+                    if 1024 <= p <= 65535 and p != 5037:
+                        defaults["preferred_adb_port"] = p
+                except Exception:
+                    pass
+                mode = str(raw.get("preferred_mode", "adb")).strip().lower()
+                if mode in ("adb", "tcp", "udp", "aoa"):
+                    defaults["preferred_mode"] = mode
+    except Exception:
+        pass
+    return defaults
+
+
+def save_host_config(config: dict, path: str = None) -> bool:
+    import json as _json
+    cfg_path = path or get_host_config_path()
+    try:
+        os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+        payload = {
+            "pinned_serial": (str(config.get("pinned_serial") or "").strip() or None),
+            "pinned_model": (str(config.get("pinned_model") or "").strip() or None),
+            "preferred_adb_port": int(config.get("preferred_adb_port") or DEFAULT_PRIVATE_ADB_PORT),
+            "preferred_mode": str(config.get("preferred_mode") or "adb").strip().lower(),
+        }
+        tmp_path = cfg_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            _json.dump(payload, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, cfg_path)
+        return True
+    except Exception:
+        return False
+
+
+def update_host_config(path: str = None, **kwargs) -> dict:
+    cfg = load_host_config(path=path)
+    cfg.update(kwargs)
+    save_host_config(cfg, path=path)
+    return cfg
+
+
+def clear_pinned_device(path: str = None) -> dict:
+    return update_host_config(path=path, pinned_serial=None, pinned_model=None)
+
+
+def _is_tcp_port_free(port: int) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def set_active_adb_server_port(port: int):
+    global _active_adb_server_port
+    p = int(port)
+    if p == 5037:
+        raise ValueError("El puerto 5037 esta reservado al servidor ADB global; usa un puerto privado.")
+    with _adb_port_lock:
+        _active_adb_server_port = p
+
+
+def get_active_adb_server_port(preferred_port: int = None) -> int:
+    global _active_adb_server_port
+    with _adb_port_lock:
+        if preferred_port is not None:
+            p = int(preferred_port)
+            if p != 5037 and 1024 <= p <= 65535:
+                _active_adb_server_port = p
+                return p
+        if _active_adb_server_port is not None and _active_adb_server_port != 5037:
+            return _active_adb_server_port
+    return resolve_private_adb_port(preferred_port=preferred_port or DEFAULT_PRIVATE_ADB_PORT)
+
+
+def resolve_private_adb_port(preferred_port: int = DEFAULT_PRIVATE_ADB_PORT) -> int:
+    """
+    Selects a dedicated private ADB server port (never global 5037) so IDEs and other
+    Android tools can never restart or kill Screendroid's tunnel.
+    """
+    global _active_adb_server_port
+    with _adb_port_lock:
+        if _active_adb_server_port is not None and _active_adb_server_port != 5037:
+            return _active_adb_server_port
+        candidates = []
+        try:
+            pref = int(preferred_port)
+            if 1024 <= pref <= 65535 and pref != 5037:
+                candidates.append(pref)
+        except Exception:
+            pass
+        for p in PRIVATE_ADB_PORT_RANGE:
+            if p not in candidates and p != 5037:
+                candidates.append(p)
+        for p in candidates:
+            if _is_tcp_port_free(p):
+                _active_adb_server_port = p
+                return p
+        fallback = DEFAULT_PRIVATE_ADB_PORT
+        _active_adb_server_port = fallback
+        return fallback
+
+
+def find_free_local_port(preferred: int = 0) -> int:
+    """Allocates a free ephemeral localhost TCP port for isolated `adb forward` bindings."""
+    if preferred and 1024 <= int(preferred) <= 65535 and _is_tcp_port_free(int(preferred)):
+        return int(preferred)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def build_adb_env(adb_server_port: int = None) -> dict:
+    """Builds an isolated environment preserving user ~/.android keys while pinning private ADB port."""
+    port = int(adb_server_port or get_active_adb_server_port())
+    env = os.environ.copy()
+    env["ANDROID_ADB_SERVER_PORT"] = str(port)
+    env["ADB_LOCAL_TRANSPORT_MAX_PORT"] = "0"
+    return env
+
+
+def build_adb_cmd(adb_bin: str, *args, adb_server_port: int = None, serial: str = None) -> list:
+    """Constructs an ADB CLI invocation strictly isolated to Screendroid's private port and target serial."""
+    port = int(adb_server_port or get_active_adb_server_port())
+    cmd = [adb_bin, "-P", str(port)]
+    if serial:
+        cmd.extend(["-s", str(serial)])
+    cmd.extend([str(a) for a in args])
+    return cmd
+
+
+def scan_adb_devices(adb_bin: str = None, timeout: float = 6.0, adb_server_port: int = None) -> list:
+    """Queries connected ADB devices on Screendroid's private ADB server with cold-start auto-retry."""
     adb_exe = adb_bin or find_adb_executable(prefer_bundled=True)
     if not adb_exe:
         return []
+    port = int(adb_server_port or get_active_adb_server_port())
     adb_dir = os.path.dirname(adb_exe) or None
+    cmd = build_adb_cmd(adb_exe, "devices", "-l", adb_server_port=port)
+    env = build_adb_env(port)
     for attempt in (1, 2):
         try:
             res = subprocess.run(
-                [adb_exe, "devices", "-l"],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=timeout if attempt == 1 else 3.5,
                 cwd=adb_dir,
+                env=env,
                 creationflags=_WIN_SUBPROCESS_FLAGS,
             )
             if res.returncode == 0:
                 return parse_adb_devices_output(res.stdout)
-            # If server daemon was just being spawned, give it a moment and retry once
             time.sleep(0.35)
         except subprocess.TimeoutExpired:
             time.sleep(0.35)
@@ -3500,12 +3827,12 @@ def scan_adb_devices(adb_bin: str = None, timeout: float = 6.0) -> list:
     return []
 
 
-def resolve_adb_target(adb_bin: str, selected_serial: str = None) -> tuple:
+def resolve_adb_target(adb_bin: str, selected_serial: str = None, adb_server_port: int = None) -> tuple:
     """
     Strictly resolves the target serial for ADB operations.
     When selected_serial is provided, NEVER falls back to or touches other devices.
     """
-    devices = scan_adb_devices(adb_bin=adb_bin)
+    devices = scan_adb_devices(adb_bin=adb_bin, adb_server_port=adb_server_port)
     target = (selected_serial or "").strip() or None
 
     if target:
@@ -3543,21 +3870,32 @@ def resolve_adb_target(adb_bin: str, selected_serial: str = None) -> tuple:
     )
 
 
-def remove_adb_forward(port: int, serial: str = None, adb_bin: str = None) -> bool:
-    """Removes the TCP forward rule strictly on `serial` without affecting other Android devices."""
+def remove_adb_forward(
+    port: int,
+    serial: str = None,
+    adb_bin: str = None,
+    adb_server_port: int = None,
+) -> bool:
+    """Removes the TCP forward rule strictly on `serial` inside Screendroid's private ADB server."""
     if not serial:
         return False
-    adb_exe = adb_bin or find_adb_executable()
+    adb_exe = adb_bin or find_adb_executable(prefer_bundled=True)
     if not adb_exe:
         return False
+    srv_port = int(adb_server_port or get_active_adb_server_port())
     try:
         adb_dir = os.path.dirname(adb_exe) or None
+        cmd = build_adb_cmd(
+            adb_exe, "forward", "--remove", f"tcp:{int(port)}",
+            adb_server_port=srv_port, serial=serial,
+        )
         subprocess.run(
-            [adb_exe, "-s", serial, "forward", "--remove", f"tcp:{int(port)}"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=3.0,
             cwd=adb_dir,
+            env=build_adb_env(srv_port),
             creationflags=_WIN_SUBPROCESS_FLAGS,
         )
         return True
@@ -3565,19 +3903,49 @@ def remove_adb_forward(port: int, serial: str = None, adb_bin: str = None) -> bo
         return False
 
 
-def kill_adb_server(adb_bin: str = None, timeout: float = 3.5) -> bool:
-    """Terminates the local ADB daemon cleanly so zero background adb.exe processes remain."""
-    adb_exe = adb_bin or find_adb_executable()
+def kill_adb_server(adb_bin: str = None, timeout: float = 3.5, adb_server_port: int = None) -> bool:
+    """Terminates ONLY Screendroid's private ADB server, never touching the system port 5037 server."""
+    adb_exe = adb_bin or find_adb_executable(prefer_bundled=True)
     if not adb_exe:
+        return False
+    srv_port = int(adb_server_port or get_active_adb_server_port())
+    if srv_port == 5037:
         return False
     try:
         adb_dir = os.path.dirname(adb_exe) or None
+        cmd = build_adb_cmd(adb_exe, "kill-server", adb_server_port=srv_port)
         res = subprocess.run(
-            [adb_exe, "kill-server"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout,
             cwd=adb_dir,
+            env=build_adb_env(srv_port),
+            creationflags=_WIN_SUBPROCESS_FLAGS,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def restart_private_adb_server(adb_bin: str = None, adb_server_port: int = None, timeout: float = 5.0) -> bool:
+    """Cleanly restarts ONLY Screendroid's private ADB daemon without touching IDEs or ESP32 serial ports."""
+    adb_exe = adb_bin or find_adb_executable(prefer_bundled=True)
+    if not adb_exe:
+        return False
+    srv_port = int(adb_server_port or get_active_adb_server_port())
+    kill_adb_server(adb_bin=adb_exe, timeout=3.0, adb_server_port=srv_port)
+    time.sleep(0.25)
+    try:
+        adb_dir = os.path.dirname(adb_exe) or None
+        cmd = build_adb_cmd(adb_exe, "start-server", adb_server_port=srv_port)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=adb_dir,
+            env=build_adb_env(srv_port),
             creationflags=_WIN_SUBPROCESS_FLAGS,
         )
         return res.returncode == 0
@@ -3587,24 +3955,32 @@ def kill_adb_server(adb_bin: str = None, timeout: float = 3.5) -> bool:
 
 def connect_transport(args, state: MonitorState = None):
     if args.mode == "adb":
-        adb_bin = find_adb_executable()
+        adb_bin = find_adb_executable(prefer_bundled=True)
         if not adb_bin:
             raise RuntimeError("No se encontro 'adb' en PATH ni incluido en platform-tools (instala Android Platform-Tools)")
 
+        adb_srv_port = get_active_adb_server_port(getattr(args, "adb_port", None))
         requested_serial = state.get_target_serial() if state is not None else getattr(args, "serial", None)
-        target_serial, _dev_info = resolve_adb_target(adb_bin, requested_serial)
+        target_serial, dev_info = resolve_adb_target(adb_bin, requested_serial, adb_server_port=adb_srv_port)
         adb_dir = os.path.dirname(adb_bin) or None
+        device_port = int(args.port)
+        local_port = find_free_local_port()
 
-        # Clear any stale forward ONLY on target_serial before binding fresh port
-        remove_adb_forward(args.port, serial=target_serial, adb_bin=adb_bin)
+        # Bind an ephemeral localhost port strictly to target_serial inside our private ADB server
+        remove_adb_forward(local_port, serial=target_serial, adb_bin=adb_bin, adb_server_port=adb_srv_port)
+        fwd_cmd = build_adb_cmd(
+            adb_bin, "forward", f"tcp:{local_port}", f"tcp:{device_port}",
+            adb_server_port=adb_srv_port, serial=target_serial,
+        )
         try:
             subprocess.run(
-                [adb_bin, "-s", target_serial, "forward", f"tcp:{args.port}", f"tcp:{args.port}"],
+                fwd_cmd,
                 check=True,
                 timeout=12,
                 capture_output=True,
                 text=True,
                 cwd=adb_dir,
+                env=build_adb_env(adb_srv_port),
                 creationflags=_WIN_SUBPROCESS_FLAGS,
             )
         except subprocess.TimeoutExpired:
@@ -3614,21 +3990,35 @@ def connect_transport(args, state: MonitorState = None):
             raise RuntimeError(f"adb forward fallo en {target_serial} ({detail})")
 
         if state is not None:
-            state.emit_telemetry("adb_bound", serial=target_serial, port=args.port, adb_bin=adb_bin)
-        return TcpTransport("127.0.0.1", args.port), (adb_bin, target_serial, args.port)
+            state.emit_telemetry(
+                "adb_bound",
+                serial=target_serial,
+                port=local_port,
+                device_port=device_port,
+                adb_bin=adb_bin,
+                adb_server_port=adb_srv_port,
+                transport_id=dev_info.get("transport_id", ""),
+            )
+        return TcpTransport("127.0.0.1", local_port), (adb_bin, target_serial, local_port, adb_srv_port)
     elif args.mode == "tcp":
         return TcpTransport(args.host, args.port), None
     elif args.mode == "udp":
         return UdpTransport(args.host, args.port), None
     else:
         requested_serial = state.get_target_serial() if state is not None else getattr(args, "serial", None)
-        return AoaTransport(target_serial=requested_serial), None
+        blocked_cb = (
+            (lambda msg: state.emit_telemetry("aoa_blocked", message=msg))
+            if state is not None
+            else None
+        )
+        return AoaTransport(target_serial=requested_serial, blocked_log_callback=blocked_cb), None
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Screendroid PC Host (Video Multi-Hilo + Cursor + Audio Bidireccional)")
     parser.add_argument("--mode", choices=["adb", "tcp", "udp", "aoa"], default="adb")
     parser.add_argument("--serial", default=None, help="Serial exacto del dispositivo Android para aislar ADB/AOA")
+    parser.add_argument("--adb-port", type=int, default=None, help="Puerto privado para el servidor ADB aislado (por defecto 5039)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=27183)
     parser.add_argument("--monitor", type=int, default=2, help="Monitor inicial por defecto (2=segundo monitor)")
@@ -3653,6 +4043,7 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
     if show_banner:
         print_startup_banner()
 
+    adb_srv_port = get_active_adb_server_port(getattr(args, "adb_port", None)) if args.mode == "adb" else None
     initial_fps = 120 if args.preset_120 else max(15, min(240, int(args.fps)))
     max_w, max_h = parse_resolution(args.target_res)
     h264_available = check_ffmpeg_h264_usable()
@@ -3675,11 +4066,23 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
     if enable_key_listener:
         start_live_key_listener(state)
 
-    state.emit_telemetry("capabilities", h264_available=h264_available, mode=args.mode, port=args.port, host=args.host)
+    state.emit_telemetry(
+        "capabilities",
+        h264_available=h264_available,
+        mode=args.mode,
+        port=args.port,
+        host=args.host,
+        adb_server_port=adb_srv_port,
+    )
     state.emit_telemetry("status", state="waiting", message=f"Esperando tablet ({args.mode.upper()})...")
-    print(f"-> Screendroid Host v1.1.3 listo. Esperando tablet ({args.mode.upper()})...")
+    if args.mode == "adb":
+        print(f"-> Screendroid Host v1.2 listo | ADB privado :{adb_srv_port} | Esperando tablet...")
+    else:
+        print(f"-> Screendroid Host v1.2 listo. Esperando tablet ({args.mode.upper()})...")
 
     last_wait_msg = None
+    ever_connected = False
+    reconnect_attempt = 0
     with WindowsHighResTimer(1):
         while not state.stop_requested:
             raw_transport = None
@@ -3690,6 +4093,8 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
             try:
                 raw_transport, adb_binding = connect_transport(args, state=state)
                 last_wait_msg = None
+                ever_connected = True
+                reconnect_attempt = 0
                 state.emit_telemetry("status", state="connected", message=f"Conectado por {args.mode.upper()}")
                 transport = PrioritizedTransport(raw_transport, stop_event=session_stop)
                 injector = TouchInjector({"left": 0, "top": 0, "width": 1280, "height": 800})
@@ -3750,6 +4155,10 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
                         elif reason == "stopped":
                             break
 
+                # Unexpected drop (e.g., ESP32 hub hiccup / cable blip) -> trigger fast reconnect
+                if not state.stop_requested and session_stop.is_set() and ever_connected:
+                    raise EOFError("Micro-corte USB detectado; reconectando al mismo serial")
+
             except KeyboardInterrupt:
                 state.stop_requested = True
                 break
@@ -3757,18 +4166,32 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
                 if state.stop_requested:
                     break
                 msg = str(exc)
-                state.emit_telemetry("status", state="waiting", message=f"Esperando ({args.mode.upper()}): {msg}")
+                delay = RECONNECT_BACKOFF_SECONDS[min(reconnect_attempt, len(RECONNECT_BACKOFF_SECONDS) - 1)]
+                reconnect_attempt += 1
+                if ever_connected:
+                    state.emit_telemetry(
+                        "status",
+                        state="reconnecting",
+                        attempt=reconnect_attempt,
+                        serial=state.get_target_serial(),
+                        backoff=delay,
+                        message=msg,
+                    )
+                else:
+                    state.emit_telemetry("status", state="waiting", message=f"Esperando ({args.mode.upper()}): {msg}")
                 if state.telemetry_callback is not None:
                     if msg != last_wait_msg:
-                        print(f"[Esperando ({args.mode.upper()})] {msg} — reintentando...")
+                        tag = "Reconectando" if ever_connected else "Esperando"
+                        print(f"[{tag} ({args.mode.upper()})] {msg} — reintento #{reconnect_attempt} en {delay:.2f}s...")
                         last_wait_msg = msg
                 else:
-                    print(f"\r[Esperando USB ({args.mode})] {msg} — reintentando en 1.5s...   ", end="")
+                    print(f"\r[Esperando USB ({args.mode})] {msg} — reintentando en {delay:.2f}s...   ", end="")
                     _safe_stdout_flush()
-                for _ in range(15):
+                steps = max(1, int(round(delay / 0.05)))
+                for _ in range(steps):
                     if state.stop_requested:
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.05)
             finally:
                 session_stop.set()
                 if mic_receiver is not None:
@@ -3779,8 +4202,9 @@ def run_host(args, state: MonitorState = None, enable_key_listener: bool = True,
                 elif raw_transport is not None:
                     raw_transport.close()
                 if adb_binding is not None:
-                    b_adb, b_serial, b_port = adb_binding
-                    remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb)
+                    b_adb, b_serial, b_port = adb_binding[:3]
+                    b_srv = adb_binding[3] if len(adb_binding) >= 4 else adb_srv_port
+                    remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb, adb_server_port=b_srv)
 
     state.emit_telemetry("status", state="stopped", message="Transmision detenida")
     print("\nTransmision USB finalizada.")

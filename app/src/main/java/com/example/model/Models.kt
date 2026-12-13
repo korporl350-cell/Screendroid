@@ -50,6 +50,7 @@ enum class ConnectionStage {
     LISTENING,
     HANDSHAKING,
     STREAMING,
+    RECONNECTING,
     ERROR
 }
 

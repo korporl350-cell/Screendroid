@@ -2,6 +2,18 @@
 
 Todos los cambios relevantes de **Screendroid** (KorCore Sym) se documentan en este archivo siguiendo [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.2] - 2026-12-13
+
+### Añadido
+- **Servidor ADB privado y aislado (`5039–5049`)**: Screendroid ya nunca usa ni cierra el servidor ADB global (`5037`) de Android Studio, VS Code o PlatformIO. Usa puerto local efímero para `adb forward`, desactiva el escaneo de emuladores (`ADB_LOCAL_TRANSPORT_MAX_PORT=0`) y al cerrar elimina solo su regla y su propio servidor.
+- **Protección de periféricos USB en modo Directo (AOA)**: lista de bloqueo automática de VID/clases para ESP32 (`0x303A`), CP210x (`0x10C4`), CH340/CH9102 (`0x1A86`), FTDI (`0x0403`), Prolific, Arduino, STM32, Teensy, RP2040, HID, audio y hubs USB, evitando desconexiones o reinicios al compilar/conectar placas.
+- **Serial fijado persistente y reconexión rápida estricta**: la GUI recuerda la tablet favorita en `host_config.json`, nunca cambia silenciosamente a otro teléfono conectado si la tablet cae, y reconecta en ráfagas (`0.25s → 0.5s → 1.0s → 1.5s`) únicamente al mismo serial fijado.
+- **Controles de aislamiento en Windows GUI**: indicador `ADB :<puerto>`, botón **Olvidar** dispositivo fijado, resumen de aislamiento y botón **Reiniciar ADB privado** en *Opciones avanzadas*.
+- **Ventana de gracia de 8 segundos en Android**: ante microcortes USB, `StreamSessionManager` silencia audio/micrófono y conserva el último cuadro en el `SurfaceView` con un aviso sutil **Reconectando señal USB…**, reanudando al instante cuando regresa el enlace.
+- **Desactivación de inicio automático accidental**: la GUI de Windows solo arranca la transmisión automáticamente si se pasa `--autostart`, y mejora la detección de dispositivos (`unauthorized` / `no permissions`).
+
+---
+
 ## [1.1.3] - 2026-12-09
 
 ### Añadido

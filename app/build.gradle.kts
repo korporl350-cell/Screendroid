@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.usbdisplay.qkmvxr"
     minSdk = 16
     targetSdk = 36
-    versionCode = 5
-    versionName = "1.1.3"
+    versionCode = 6
+    versionName = "1.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

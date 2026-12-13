@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Screendroid Host GUI v1.1.3 (Beta estable) — Autor: KorCore Sym (GNU GPLv3)
+Screendroid Host GUI v1.2 (Beta estable) — Autor: KorCore Sym (GNU GPLv3)
 Aplicacion grafica simple y moderna para Windows (sin ventana CMD).
 Incluye:
   - Panel superior en vivo: FPS | Resolucion | Mbps | Latencia (RTT ms) + onda FPS
@@ -37,7 +37,7 @@ for _cand in (_REPO_ASSETS_HOST, _HERE):
 
 import usb_display_host as host  # noqa: E402
 
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.2"
 GUI_CHANNEL_LABEL = "Beta · Estable"
 
 # Modern dark Screendroid palette
@@ -319,11 +319,20 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._last_dropped = 0
         self._last_latency_ms = None
 
+        self._host_cfg = host.load_host_config()
+        self._adb_server_port = host.resolve_private_adb_port(
+            self._host_cfg.get("preferred_adb_port", host.DEFAULT_PRIVATE_ADB_PORT)
+        )
+        self._pinned_serial = self._host_cfg.get("pinned_serial")
+        self._pinned_model = self._host_cfg.get("pinned_model")
+        self._local_forward_port = None
+        self._last_transport_id = ""
         self._adb_devices = []
         self._dev_label_to_serial = {}
-        self._selected_serial = None
-        self._bound_adb = None  # (adb_bin, serial, port)
+        self._selected_serial = self._pinned_serial
+        self._bound_adb = None  # (adb_bin, serial, local_port, adb_server_port)
         self._dev_scan_inflight = False
+        self._adb_restart_inflight = False
         self._initial_autostart_pending = auto_start
 
         self._audio_var = ctk.BooleanVar(value=True)
@@ -643,11 +652,23 @@ class ScreendroidDesktopApp(ctk.CTk):
         )
         self._dev_badge.pack(side="left", padx=(8, 0))
 
+        self._adb_port_chip = ctk.CTkLabel(
+            dev_title_wrap,
+            text=f"ADB :{self._adb_server_port}",
+            font=(FONT_MONO, 10),
+            text_color=C_CYAN_TEXT,
+            fg_color=C_BETA_BG,
+            corner_radius=6,
+            height=20,
+            padx=7,
+        )
+        self._adb_port_chip.pack(side="left", padx=(6, 0))
+
         self._dev_scan_btn = ctk.CTkButton(
             dev_hdr,
             text="↻ Detectar",
             font=(FONT_UI, 11),
-            width=94,
+            width=90,
             height=26,
             corner_radius=8,
             fg_color=C_CARD_INNER,
@@ -656,6 +677,21 @@ class ScreendroidDesktopApp(ctk.CTk):
             command=lambda: self._trigger_adb_scan_async(initial_scan=False),
         )
         self._dev_scan_btn.pack(side="right")
+
+        self._dev_forget_btn = ctk.CTkButton(
+            dev_hdr,
+            text="Olvidar",
+            font=(FONT_UI, 11),
+            width=66,
+            height=26,
+            corner_radius=8,
+            fg_color=C_CARD_INNER,
+            hover_color="#3A1D24",
+            text_color=C_MUTED,
+            state=("normal" if self._pinned_serial else "disabled"),
+            command=self._action_forget_device,
+        )
+        self._dev_forget_btn.pack(side="right", padx=(0, 6))
 
         dev_body = ctk.CTkFrame(dev_card, fg_color="transparent")
         dev_body.pack(fill="x", padx=12, pady=(0, 10))
@@ -957,6 +993,30 @@ class ScreendroidDesktopApp(ctk.CTk):
             command=self._open_log_dialog,
         ).pack(side="right")
 
+        iso_row = ctk.CTkFrame(self._adv_panel, fg_color="#0A131D", corner_radius=8)
+        iso_row.pack(fill="x", padx=12, pady=(2, 6))
+        self._iso_status_lbl = ctk.CTkLabel(
+            iso_row,
+            text=self._format_isolation_summary(),
+            font=(FONT_MONO, 10),
+            text_color=C_CYAN_TEXT,
+            anchor="w",
+        )
+        self._iso_status_lbl.pack(side="left", padx=10, pady=6)
+        self._restart_adb_btn = ctk.CTkButton(
+            iso_row,
+            text="↻ Reiniciar ADB privado",
+            font=(FONT_UI, 10, "bold"),
+            height=24,
+            width=154,
+            corner_radius=7,
+            fg_color=C_CARD_INNER,
+            hover_color="#1E3247",
+            text_color=C_CYAN_TEXT,
+            command=self._action_restart_private_adb,
+        )
+        self._restart_adb_btn.pack(side="right", padx=6, pady=4)
+
         ctk.CTkLabel(
             self._adv_panel,
             text="Atajos: 1–9 pantalla · A sonido · W volumen · C video · F FPS · B búfer · R actualizar",
@@ -1035,6 +1095,58 @@ class ScreendroidDesktopApp(ctk.CTk):
         elif ch == "r":
             self._action_rescan()
 
+    def _format_isolation_summary(self) -> str:
+        tunnel = f" · Túnel :{self._local_forward_port}" if self._local_forward_port else ""
+        return f"ADB privado :{self._adb_server_port}{tunnel} · AOA protege ESP32/UART"
+
+    def _refresh_isolation_ui(self):
+        try:
+            self._adb_port_chip.configure(text=f"ADB :{self._adb_server_port}")
+            self._iso_status_lbl.configure(text=self._format_isolation_summary())
+            self._dev_forget_btn.configure(
+                state=("normal" if (self._pinned_serial and not self._running) else "disabled"),
+                text_color=(C_AMBER if (self._pinned_serial and not self._running) else C_MUTED),
+            )
+        except Exception:
+            pass
+
+    def _action_forget_device(self):
+        if self._running:
+            return
+        self._pinned_serial = None
+        self._pinned_model = None
+        self._selected_serial = None
+        host.clear_pinned_device()
+        self._refresh_isolation_ui()
+        self._guide_lbl.configure(
+            text="Dispositivo fijado borrado. Elige manualmente tu tablet en la lista.",
+            text_color=C_CYAN_TEXT,
+        )
+        self._apply_adb_devices(self._adb_devices, initial_scan=False)
+
+    def _action_restart_private_adb(self):
+        if self._closing or self._adb_restart_inflight:
+            return
+        if self._running:
+            self._guide_lbl.configure(
+                text="Detén la transmisión antes de reiniciar el servidor ADB privado.",
+                text_color=C_AMBER,
+            )
+            return
+        self._adb_restart_inflight = True
+        self._restart_adb_btn.configure(text="Reiniciando...", state="disabled")
+        self._dev_badge.configure(text="Reiniciando ADB", text_color=C_AMBER, fg_color=C_AMBER_SOFT)
+
+        def _worker():
+            ok = False
+            try:
+                ok = host.restart_private_adb_server(adb_server_port=self._adb_server_port)
+            except Exception:
+                ok = False
+            self._push_event("adb_restarted", {"ok": ok})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     # ---- Isolated ADB Device Scanning & Selection ----
     def _trigger_adb_scan_async(self, initial_scan: bool = False):
         if self._closing or self._dev_scan_inflight:
@@ -1043,9 +1155,11 @@ class ScreendroidDesktopApp(ctk.CTk):
         if not self._running:
             self._dev_badge.configure(text="Buscando...", text_color=C_CYAN, fg_color=C_CYAN_SOFT)
 
+        srv_port = self._adb_server_port
+
         def _worker():
             try:
-                devices = host.scan_adb_devices(timeout=6.0)
+                devices = host.scan_adb_devices(timeout=6.0, adb_server_port=srv_port)
             except Exception:
                 devices = []
             finally:
@@ -1067,46 +1181,76 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._dev_label_to_serial = {}
 
         if not self._adb_devices:
-            self._dev_menu.configure(values=[_NO_DEVICES_LABEL])
-            self._dev_menu.set(_NO_DEVICES_LABEL)
-            if not self._running:
-                self._selected_serial = None
-            self._dev_badge.configure(text="Sin USB", text_color=C_MUTED, fg_color=C_CARD_INNER)
-            if not self._running:
-                self._guide_lbl.configure(
-                    text="Conecta tu tablet por cable USB y activa la depuración USB.",
-                    text_color=C_CYAN_TEXT,
-                )
+            if self._pinned_serial:
+                label = f"Fijado: {self._pinned_model or 'Tablet'} · {self._pinned_serial} [Desconectado]"
+                self._dev_menu.configure(values=[label])
+                self._dev_menu.set(label)
+                if not self._running:
+                    self._selected_serial = self._pinned_serial
+                self._dev_badge.configure(text="Fijado · Sin USB", text_color=C_AMBER, fg_color=C_AMBER_SOFT)
+                if not self._running:
+                    self._guide_lbl.configure(
+                        text=f"Tablet fijada ({self._pinned_model or self._pinned_serial}) desconectada. Conecta su cable USB.",
+                        text_color=C_AMBER,
+                    )
+            else:
+                self._dev_menu.configure(values=[_NO_DEVICES_LABEL])
+                self._dev_menu.set(_NO_DEVICES_LABEL)
+                if not self._running:
+                    self._selected_serial = None
+                self._dev_badge.configure(text="Sin USB", text_color=C_MUTED, fg_color=C_CARD_INNER)
+                if not self._running:
+                    self._guide_lbl.configure(
+                        text="Conecta tu tablet por cable USB y activa la depuración USB.",
+                        text_color=C_CYAN_TEXT,
+                    )
+            self._refresh_isolation_ui()
             self._initial_autostart_pending = False
             return
 
         labels = []
         for d in self._adb_devices:
-            lbl = f"{d['model']} · {d['serial']}  [{d['status_label']}]"
+            pin_mark = "★ " if (self._pinned_serial and d["serial"] == self._pinned_serial) else ""
+            lbl = f"{pin_mark}{d['model']} · {d['serial']}  [{d['status_label']}]"
             # Avoid accidental duplicate strings in option menu
             if lbl in self._dev_label_to_serial:
-                lbl = f"{d['model']} · {d['serial']} ({d.get('transport_id', '')})  [{d['status_label']}]"
+                lbl = f"{pin_mark}{d['model']} · {d['serial']} ({d.get('transport_id', '')})  [{d['status_label']}]"
             self._dev_label_to_serial[lbl] = d["serial"]
             labels.append(lbl)
 
         self._dev_menu.configure(values=labels)
 
-        # Keep current pinned serial strictly if present; do NOT switch silently to another device!
+        # Strict isolation: when a device is pinned, NEVER silently switch to another Android phone!
+        target_pin = self._pinned_serial or self._selected_serial
         current_match = next(
-            (d for d in self._adb_devices if d["serial"] == self._selected_serial),
+            (d for d in self._adb_devices if target_pin and d["serial"] == target_pin),
             None,
         )
-        if current_match is None and not self._running:
+
+        if self._pinned_serial and current_match is None and not self._running:
+            missing_lbl = f"Falta fijado: {self._pinned_model or self._pinned_serial} (otros ignorados)"
+            self._dev_menu.configure(values=[missing_lbl] + labels)
+            self._dev_menu.set(missing_lbl)
+            self._selected_serial = self._pinned_serial
+            self._dev_badge.configure(text="Falta fijado", text_color=C_AMBER, fg_color=C_AMBER_SOFT)
+            self._guide_lbl.configure(
+                text=f"Tu tablet fijada no está conectada. Se ignoraron los otros {len(self._adb_devices)} equipo(s).",
+                text_color=C_AMBER,
+            )
+            self._refresh_isolation_ui()
+            self._initial_autostart_pending = False
+            return
+
+        if current_match is None and not self._running and not self._pinned_serial:
             ready_devs = [d for d in self._adb_devices if d.get("ready")]
-            if len(ready_devs) == 1:
-                # Exactly one ready device: isolate onto it without touching unauthorized phones
+            if len(ready_devs) == 1 and len(self._adb_devices) == 1:
                 current_match = ready_devs[0]
                 self._selected_serial = current_match["serial"]
             elif len(self._adb_devices) == 1:
                 current_match = self._adb_devices[0]
                 self._selected_serial = current_match["serial"]
             else:
-                # Multiple devices (0 ready or 2+ ready): let user pick explicitly!
+                # Multiple devices and no pinned favorite: force explicit user selection
                 self._selected_serial = None
 
         if current_match is not None:
@@ -1118,8 +1262,9 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._update_device_badge(current_match)
             if not self._running:
                 if current_match.get("ready"):
+                    tag = "fijada y lista" if current_match["serial"] == self._pinned_serial else "lista"
                     self._guide_lbl.configure(
-                        text=f"Dispositivo listo ({current_match['model']}). Pulsa Conectar tablet para iniciar.",
+                        text=f"Dispositivo {current_match['model']} ({tag}). Pulsa Conectar tablet para iniciar.",
                         text_color=C_GREEN,
                     )
                 else:
@@ -1140,16 +1285,18 @@ class ScreendroidDesktopApp(ctk.CTk):
                     text_color=C_AMBER,
                 )
 
+        self._refresh_isolation_ui()
         if initial_scan and self._initial_autostart_pending:
             self._initial_autostart_pending = False
-            # Only auto-start if explicit serial was pre-selected / isolated
-            if self._selected_serial is not None:
+            if self._selected_serial is not None and current_match is not None and current_match.get("ready"):
                 self.after(150, self.start_streaming)
 
     def _update_device_badge(self, dev: dict):
         st = (dev or {}).get("state", "")
+        is_pinned = bool(self._pinned_serial and (dev or {}).get("serial") == self._pinned_serial)
         if st == "device":
-            self._dev_badge.configure(text="Aislado · Listo", text_color=C_GREEN, fg_color=C_GREEN_SOFT)
+            txt = "Fijado · Listo" if is_pinned else "Aislado · Listo"
+            self._dev_badge.configure(text=txt, text_color=C_GREEN, fg_color=C_GREEN_SOFT)
         elif st == "unauthorized":
             self._dev_badge.configure(text="Autorizar USB", text_color=C_AMBER, fg_color=C_AMBER_SOFT)
         elif st == "offline":
@@ -1164,12 +1311,19 @@ class ScreendroidDesktopApp(ctk.CTk):
         if not serial:
             return
         self._selected_serial = serial
+        self._pinned_serial = serial
         dev = next((d for d in self._adb_devices if d["serial"] == serial), None)
         if dev is not None:
+            self._pinned_model = dev.get("model")
+            host.update_host_config(
+                pinned_serial=self._pinned_serial,
+                pinned_model=self._pinned_model,
+                preferred_adb_port=self._adb_server_port,
+            )
             self._update_device_badge(dev)
             if dev.get("ready"):
                 self._guide_lbl.configure(
-                    text=f"Equipo seleccionado: {dev['model']} ({serial}). Pulsa Conectar tablet.",
+                    text=f"Fijado: {dev['model']} ({serial}). Pulsa Conectar tablet para iniciar.",
                     text_color=C_CYAN_TEXT,
                 )
             elif dev.get("state") == "unauthorized":
@@ -1177,6 +1331,9 @@ class ScreendroidDesktopApp(ctk.CTk):
                     text=f"Acepta 'Permitir depuración USB' en {dev['model']} ({serial}) y pulsa Conectar.",
                     text_color=C_AMBER,
                 )
+        else:
+            host.update_host_config(pinned_serial=self._pinned_serial)
+        self._refresh_isolation_ui()
 
     # ---- Monitor buttons (auto 2-col grid for 3+ screens) ----
     def _refresh_monitors(self, initial: bool = False):
@@ -1300,6 +1457,7 @@ class ScreendroidDesktopApp(ctk.CTk):
             "--mode", self._mode,
             "--host", ip,
             "--port", str(port),
+            "--adb-port", str(self._adb_server_port),
             "--monitor", str(self._selected_monitor),
             "--fps", str(self._target_fps),
             "--codec", "h264" if self._codec_name == "H264" else "auto",
@@ -1400,9 +1558,35 @@ class ScreendroidDesktopApp(ctk.CTk):
             ser = data.get("serial")
             port = int(data.get("port", 27183))
             adb_bin = data.get("adb_bin")
+            srv_port = int(data.get("adb_server_port", self._adb_server_port))
+            self._adb_server_port = srv_port
+            self._local_forward_port = port
+            self._last_transport_id = str(data.get("transport_id", "") or "")
             if ser:
                 self._selected_serial = ser
-                self._bound_adb = (adb_bin, ser, port)
+                self._bound_adb = (adb_bin, ser, port, srv_port)
+            self._refresh_isolation_ui()
+
+        elif ev_type == "adb_restarted":
+            self._adb_restart_inflight = False
+            ok = bool(data.get("ok", False))
+            self._restart_adb_btn.configure(text="↻ Reiniciar ADB privado", state="normal")
+            if ok:
+                self._guide_lbl.configure(
+                    text=f"Servidor ADB privado (:{self._adb_server_port}) reiniciado sin tocar otros equipos.",
+                    text_color=C_GREEN,
+                )
+            else:
+                self._guide_lbl.configure(
+                    text=f"No se pudo reiniciar ADB privado (:{self._adb_server_port}).",
+                    text_color=C_AMBER,
+                )
+            self._trigger_adb_scan_async(initial_scan=False)
+
+        elif ev_type == "aoa_blocked":
+            msg = str(data.get("message", "")).strip()
+            if msg:
+                self._logs.append(msg)
 
         elif ev_type == "latency":
             self._apply_latency_tile(data.get("latency_ms"), dropped=self._last_dropped)
@@ -1524,14 +1708,24 @@ class ScreendroidDesktopApp(ctk.CTk):
                 self._reset_tiles()
                 self._set_flush_enabled(False)
                 self._set_status("waiting", _humanize_wait_message(raw_msg, self._mode))
+            elif st == "reconnecting":
+                attempt = int(data.get("attempt", 1))
+                dev_name = self._pinned_model or self._selected_serial or "tablet"
+                self._set_flush_enabled(False)
+                self._set_status(
+                    "reconnecting",
+                    f"Micro-corte USB · reconectando con {dev_name} (intento #{attempt})...",
+                )
             elif st == "connected":
                 self._last_banner_monitor = -1
                 self._set_status("connecting", "Dispositivo conectado. Iniciando imagen...")
                 self._set_flush_enabled(True)
             elif st == "stopped":
                 self._last_banner_monitor = -1
+                self._local_forward_port = None
                 self._reset_tiles()
                 self._set_flush_enabled(False)
+                self._refresh_isolation_ui()
                 self._set_status("idle", "Desconectado. Pulsa Conectar cuando quieras volver.")
 
         elif ev_type == "error":
@@ -1544,12 +1738,14 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._running = False
             self._state = None
             self._bound_adb = None
+            self._local_forward_port = None
             self._last_banner_monitor = -1
             self._reset_tiles()
             self._set_flush_enabled(False)
             self._set_status("idle", "Desconectado. Pulsa Conectar tablet para iniciar.")
             self._sync_main_button()
             self._set_connection_controls_enabled(True)
+            self._refresh_isolation_ui()
             self._trigger_adb_scan_async(initial_scan=False)
 
     def _reset_tiles(self):
@@ -1577,6 +1773,12 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._status_text.configure(text="Iniciando...", text_color=C_CYAN)
             self._hero.configure(border_color=C_CYAN)
             self._guide_lbl.configure(text=message, text_color=C_CYAN_TEXT)
+        elif code == "reconnecting":
+            self._status_pill.configure(fg_color=C_AMBER_SOFT, border_color=C_AMBER)
+            self._status_dot.configure(text_color=C_AMBER)
+            self._status_text.configure(text="Reconectando", text_color=C_AMBER)
+            self._hero.configure(border_color=C_AMBER)
+            self._guide_lbl.configure(text=message, text_color=C_AMBER)
         elif code == "waiting":
             self._status_pill.configure(fg_color=C_AMBER_SOFT, border_color=C_AMBER)
             self._status_dot.configure(text_color=C_AMBER)
@@ -1598,6 +1800,8 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._status_dot.configure(text_color=C_GREEN if self._pulse else "#0D6A42")
         elif self._status_code == "connecting":
             self._status_dot.configure(text_color=C_CYAN if self._pulse else "#0E6B7D")
+        elif self._status_code == "reconnecting":
+            self._status_dot.configure(text_color=C_AMBER if self._pulse else "#7A520B")
         elif self._status_code == "waiting":
             self._status_dot.configure(text_color=C_AMBER if self._pulse else "#75520F")
         self.after(700, self._tick_pulse)
@@ -1773,15 +1977,16 @@ class ScreendroidDesktopApp(ctk.CTk):
             hover_color="#1E3247", text_color=C_MUTED, command=_clear
         ).pack(side="left")
 
-    # ---- Clean close + adb kill-server ----
+    # ---- Clean close + kill ONLY Screendroid's private ADB server ----
     def _atexit_kill_adb(self):
         if not self._adb_cleaned:
             self._adb_cleaned = True
             try:
                 if self._bound_adb is not None:
-                    b_adb, b_serial, b_port = self._bound_adb
-                    host.remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb)
-                host.kill_adb_server(timeout=2.5)
+                    b_adb, b_serial, b_port = self._bound_adb[:3]
+                    b_srv = self._bound_adb[3] if len(self._bound_adb) >= 4 else self._adb_server_port
+                    host.remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb, adb_server_port=b_srv)
+                host.kill_adb_server(timeout=2.5, adb_server_port=self._adb_server_port)
             except Exception:
                 pass
 
@@ -1793,7 +1998,7 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._state.stop_requested = True
         try:
             self._guide_lbl.configure(
-                text="Cerrando Screendroid y deteniendo servidor ADB...",
+                text=f"Cerrando Screendroid y deteniendo ADB privado (:{self._adb_server_port})...",
                 text_color=C_AMBER,
             )
             self._main_btn.configure(state="disabled")
@@ -1813,10 +2018,11 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._adb_cleaned = True
             try:
                 if self._bound_adb is not None:
-                    b_adb, b_serial, b_port = self._bound_adb
-                    host.remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb)
+                    b_adb, b_serial, b_port = self._bound_adb[:3]
+                    b_srv = self._bound_adb[3] if len(self._bound_adb) >= 4 else self._adb_server_port
+                    host.remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb, adb_server_port=b_srv)
                     self._bound_adb = None
-                host.kill_adb_server(timeout=3.0)
+                host.kill_adb_server(timeout=3.0, adb_server_port=self._adb_server_port)
             except Exception:
                 pass
         sys.stdout = self._orig_stdout
@@ -1951,6 +2157,12 @@ def _run_smoke_test(out_path: str) -> int:
     except Exception:
         protocol_ok = False
 
+    esp_blocked = not host.is_safe_aoa_probe_candidate(0x303A, 0x1001, 0)[0]
+    cp210x_blocked = not host.is_safe_aoa_probe_candidate(0x10C4, 0xEA60, 0)[0]
+    ch340_blocked = not host.is_safe_aoa_probe_candidate(0x1A86, 0x7523, 0)[0]
+    aoa_filter_ok = esp_blocked and cp210x_blocked and ch340_blocked
+    private_adb_ok = host.resolve_private_adb_port() != 5037 and ("--adb-port" in help_text)
+
     checks = {
         "has_ctk": bool(getattr(ctk, "__version__", None)),
         "has_tkinter": getattr(tk, "TkVersion", None) is not None,
@@ -1961,6 +2173,8 @@ def _run_smoke_test(out_path: str) -> int:
         "pil_ok": pil_ok,
         "has_preset_120": "--preset-120" in help_text,
         "has_serial_flag": "--serial" in help_text,
+        "private_adb_ok": private_adb_ok,
+        "aoa_filter_ok": aoa_filter_ok,
         "humanizer_ok": human_ok,
         "adb_parser_ok": multi_ok,
         "latency_ok": lat_ok,
