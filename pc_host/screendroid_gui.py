@@ -385,7 +385,9 @@ class ScreendroidDesktopApp(ctk.CTk):
         )
         self._pinned_serial = self._host_cfg.get("pinned_serial")
         self._pinned_model = self._host_cfg.get("pinned_model")
+        self._pinned_usb_port = self._host_cfg.get("pinned_usb_port")
         self._local_forward_port = None
+        self._bound_usb_port = ""
         self._last_transport_id = ""
         self._adb_devices = []
         self._dev_label_to_serial = {}
@@ -393,6 +395,8 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._bound_adb = None  # (adb_bin, serial, local_port, adb_server_port)
         self._dev_scan_inflight = False
         self._adb_restart_inflight = False
+        self._dev_scan_thread = None
+        self._adb_restart_thread = None
         self._initial_autostart_pending = auto_start
 
         self._audio_var = ctk.BooleanVar(value=True)
@@ -1158,8 +1162,10 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._action_rescan()
 
     def _format_isolation_summary(self) -> str:
+        usb_port = self._bound_usb_port or self._pinned_usb_port or ""
+        port_part = f" · USB {usb_port}" if usb_port else ""
         tunnel = f" · Túnel :{self._local_forward_port}" if self._local_forward_port else ""
-        return f"ADB privado :{self._adb_server_port}{tunnel} · AOA protege ESP32/UART"
+        return f"ADB :{self._adb_server_port}{port_part}{tunnel} · AOA protege ESP32/UART"
 
     def _refresh_isolation_ui(self):
         try:
@@ -1177,6 +1183,8 @@ class ScreendroidDesktopApp(ctk.CTk):
             return
         self._pinned_serial = None
         self._pinned_model = None
+        self._pinned_usb_port = None
+        self._bound_usb_port = ""
         self._selected_serial = None
         host.clear_pinned_device()
         self._refresh_isolation_ui()
@@ -1202,16 +1210,19 @@ class ScreendroidDesktopApp(ctk.CTk):
         def _worker():
             ok = False
             try:
-                ok = host.restart_private_adb_server(adb_server_port=self._adb_server_port)
+                if not self._closing and not host.is_adb_shutting_down():
+                    ok = host.restart_private_adb_server(adb_server_port=self._adb_server_port)
             except Exception:
                 ok = False
-            self._push_event("adb_restarted", {"ok": ok})
+            if not self._closing:
+                self._push_event("adb_restarted", {"ok": ok})
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._adb_restart_thread = threading.Thread(target=_worker, daemon=True)
+        self._adb_restart_thread.start()
 
     # ---- Isolated ADB Device Scanning & Selection ----
     def _trigger_adb_scan_async(self, initial_scan: bool = False):
-        if self._closing or self._dev_scan_inflight:
+        if self._closing or self._dev_scan_inflight or host.is_adb_shutting_down():
             return
         self._dev_scan_inflight = True
         if not self._running:
@@ -1220,14 +1231,18 @@ class ScreendroidDesktopApp(ctk.CTk):
         srv_port = self._adb_server_port
 
         def _worker():
+            devices = []
             try:
-                devices = host.scan_adb_devices(timeout=6.0, adb_server_port=srv_port)
+                if not self._closing and not host.is_adb_shutting_down():
+                    devices = host.scan_adb_devices(timeout=6.0, adb_server_port=srv_port)
             except Exception:
                 devices = []
             finally:
-                self._push_event("adb_devices", {"devices": devices, "initial": initial_scan})
+                if not self._closing:
+                    self._push_event("adb_devices", {"devices": devices, "initial": initial_scan})
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._dev_scan_thread = threading.Thread(target=_worker, daemon=True)
+        self._dev_scan_thread.start()
 
     def _periodic_device_scan(self):
         self._scan_job = None
@@ -1278,7 +1293,8 @@ class ScreendroidDesktopApp(ctk.CTk):
             lbl = f"{pin_mark}{d['model']} · {d['serial']}  [{d['status_label']}]"
             # Avoid accidental duplicate strings in option menu
             if lbl in self._dev_label_to_serial:
-                lbl = f"{pin_mark}{d['model']} · {d['serial']} ({d.get('transport_id', '')})  [{d['status_label']}]"
+                extra = d.get("usb_port") or d.get("transport_id", "")
+                lbl = f"{pin_mark}{d['model']} · {d['serial']} ({extra})  [{d['status_label']}]"
             self._dev_label_to_serial[lbl] = d["serial"]
             labels.append(lbl)
 
@@ -1286,10 +1302,16 @@ class ScreendroidDesktopApp(ctk.CTk):
 
         # Strict isolation: when a device is pinned, NEVER silently switch to another Android phone!
         target_pin = self._pinned_serial or self._selected_serial
-        current_match = next(
-            (d for d in self._adb_devices if target_pin and d["serial"] == target_pin),
-            None,
-        )
+        matches = [d for d in self._adb_devices if target_pin and d["serial"] == target_pin]
+        current_match = None
+        if matches:
+            if self._pinned_usb_port and len(matches) > 1:
+                current_match = next(
+                    (d for d in matches if (d.get("usb_port") or "").strip() == self._pinned_usb_port),
+                    None,
+                )
+            if current_match is None:
+                current_match = matches[0]
 
         if self._pinned_serial and current_match is None and not self._running:
             missing_lbl = f"Falta fijado: {self._pinned_model or self._pinned_serial} (otros ignorados)"
@@ -1376,18 +1398,23 @@ class ScreendroidDesktopApp(ctk.CTk):
             return
         self._selected_serial = serial
         self._pinned_serial = serial
+        self._bound_usb_port = ""
         dev = next((d for d in self._adb_devices if d["serial"] == serial), None)
         if dev is not None:
             self._pinned_model = dev.get("model")
+            usb_port = (dev.get("usb_port") or "").strip() or None
+            self._pinned_usb_port = usb_port
             host.update_host_config(
                 pinned_serial=self._pinned_serial,
                 pinned_model=self._pinned_model,
+                pinned_usb_port=self._pinned_usb_port,
                 preferred_adb_port=self._adb_server_port,
             )
             self._update_device_badge(dev)
+            port_hint = f" · {usb_port}" if usb_port else ""
             if dev.get("ready"):
                 self._guide_lbl.configure(
-                    text=f"Fijado: {dev['model']} ({serial}). Pulsa Conectar tablet para iniciar.",
+                    text=f"Fijado: {dev['model']} ({serial}{port_hint}). Pulsa Conectar tablet para iniciar.",
                     text_color=C_CYAN_TEXT,
                 )
             elif dev.get("state") == "unauthorized":
@@ -1396,7 +1423,8 @@ class ScreendroidDesktopApp(ctk.CTk):
                     text_color=C_AMBER,
                 )
         else:
-            host.update_host_config(pinned_serial=self._pinned_serial)
+            self._pinned_usb_port = None
+            host.update_host_config(pinned_serial=self._pinned_serial, pinned_usb_port=None)
         self._refresh_isolation_ui()
 
     # ---- Monitor buttons (auto 2-col grid for 3+ screens) ----
@@ -1526,8 +1554,16 @@ class ScreendroidDesktopApp(ctk.CTk):
             "--fps", str(self._target_fps),
             "--codec", "h264" if self._codec_name == "H264" else "auto",
         ]
+        selected_dev = next((d for d in self._adb_devices if d["serial"] == self._selected_serial), None)
+        selected_usb_port = (
+            ((selected_dev.get("usb_port") or "").strip() if selected_dev else "")
+            or (self._pinned_usb_port if self._selected_serial == self._pinned_serial else "")
+            or ""
+        )
         if self._selected_serial:
             cli.extend(["--serial", self._selected_serial])
+        if selected_usb_port:
+            cli.extend(["--usb-port", selected_usb_port])
         if self._preset_120:
             cli.append("--preset-120")
         if self._quality_override is not None:
@@ -1548,9 +1584,11 @@ class ScreendroidDesktopApp(ctk.CTk):
             telemetry_callback=self._push_event,
             initial_quality=self._quality_override,
             target_serial=self._selected_serial,
+            target_usb_port=selected_usb_port or None,
         )
         self._running = True
         self._bound_adb = None
+        self._bound_usb_port = selected_usb_port
         self._last_banner_monitor = -1
         self._set_status("waiting", _humanize_wait_message("", self._mode))
         self._wave.clear(self._target_fps)
@@ -1819,12 +1857,36 @@ class ScreendroidDesktopApp(ctk.CTk):
             port = int(data.get("port", 27183))
             adb_bin = data.get("adb_bin")
             srv_port = int(data.get("adb_server_port", self._adb_server_port))
+            usb_port = str(data.get("usb_port", "") or "").strip()
+            tid = str(data.get("transport_id", "") or "").strip()
             self._adb_server_port = srv_port
             self._local_forward_port = port
-            self._last_transport_id = str(data.get("transport_id", "") or "")
+            self._bound_usb_port = usb_port
+            self._last_transport_id = tid
             if ser:
                 self._selected_serial = ser
                 self._bound_adb = (adb_bin, ser, port, srv_port)
+                if usb_port and self._pinned_serial and ser == self._pinned_serial:
+                    self._pinned_usb_port = usb_port
+                    host.update_host_config(pinned_usb_port=usb_port)
+            self._logs.append(
+                f"[USB Fijado] Puerto físico {usb_port or 'N/D'} | transport_id={tid or 'N/D'} "
+                f"| serial={ser or 'N/D'} | ADB :{srv_port} -> local :{port}"
+            )
+            self._refresh_isolation_ui()
+
+        elif ev_type == "usb_bound":
+            usb_port = str(data.get("usb_port", "") or "").strip()
+            ser = str(data.get("serial", "") or "").strip()
+            mode = str(data.get("mode", "aoa") or "aoa").upper()
+            if usb_port:
+                self._bound_usb_port = usb_port
+                if self._pinned_serial and (not ser or ser == self._pinned_serial):
+                    self._pinned_usb_port = usb_port
+                    host.update_host_config(pinned_usb_port=usb_port)
+            self._logs.append(
+                f"[USB Fijado {mode}] Puerto físico {usb_port or 'N/D'} | serial={ser or 'auto'}"
+            )
             self._refresh_isolation_ui()
 
         elif ev_type == "adb_restarted":
@@ -1966,10 +2028,12 @@ class ScreendroidDesktopApp(ctk.CTk):
             elif st == "reconnecting":
                 attempt = int(data.get("attempt", 1))
                 dev_name = self._pinned_model or self._selected_serial or "tablet"
+                usb_port = str(data.get("usb_port") or self._bound_usb_port or "").strip()
+                port_txt = f" ({usb_port})" if usb_port else ""
                 self._set_flush_enabled(False)
                 self._set_status(
                     "reconnecting",
-                    f"Micro-corte USB · reconectando con {dev_name} (intento #{attempt})...",
+                    f"Micro-corte USB · reconectando con {dev_name}{port_txt} (intento #{attempt})...",
                 )
             elif st == "connected":
                 self._last_banner_monitor = -1
@@ -1978,6 +2042,7 @@ class ScreendroidDesktopApp(ctk.CTk):
             elif st == "stopped":
                 self._last_banner_monitor = -1
                 self._local_forward_port = None
+                self._bound_usb_port = ""
                 self._reset_tiles()
                 self._set_flush_enabled(False)
                 self._refresh_isolation_ui()
@@ -1994,9 +2059,11 @@ class ScreendroidDesktopApp(ctk.CTk):
             self._state = None
             self._bound_adb = None
             self._local_forward_port = None
+            self._bound_usb_port = ""
             self._last_banner_monitor = -1
             self._reset_tiles()
             self._set_flush_enabled(False)
+            self._refresh_isolation_ui()
             self._set_status("idle", "Desconectado. Pulsa Conectar tablet para iniciar.")
             self._sync_main_button()
             self._set_connection_controls_enabled(True)
@@ -2239,16 +2306,16 @@ class ScreendroidDesktopApp(ctk.CTk):
             hover_color="#1E3247", text_color=C_MUTED, command=_clear
         ).pack(side="left")
 
-    # ---- Clean close + kill ONLY Screendroid's private ADB server ----
+    # ---- Clean close + kill ONLY Screendroid's private ADB server & child processes ----
     def _atexit_kill_adb(self):
         if not self._adb_cleaned:
             self._adb_cleaned = True
             try:
-                if self._bound_adb is not None:
-                    b_adb, b_serial, b_port = self._bound_adb[:3]
-                    b_srv = self._bound_adb[3] if len(self._bound_adb) >= 4 else self._adb_server_port
-                    host.remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb, adb_server_port=b_srv)
-                host.kill_adb_server(timeout=2.5, adb_server_port=self._adb_server_port)
+                host.cleanup_owned_processes(
+                    adb_server_port=self._adb_server_port,
+                    bound_adb=self._bound_adb,
+                )
+                self._bound_adb = None
             except Exception:
                 pass
 
@@ -2266,6 +2333,8 @@ class ScreendroidDesktopApp(ctk.CTk):
         if self._closing:
             return
         self._closing = True
+        # Immediately block any background scan/reconnect thread from respawning adb.exe
+        host.begin_adb_shutdown()
         self._cancel_scheduled_jobs()
         self._stop_tray_icon()
         if self._state is not None:
@@ -2273,7 +2342,7 @@ class ScreendroidDesktopApp(ctk.CTk):
         try:
             if not self._in_tray:
                 self._guide_lbl.configure(
-                    text=f"Cerrando Screendroid y deteniendo ADB privado (:{self._adb_server_port})...",
+                    text=f"Cerrando Screendroid y matando ADB/procesos propios (:{self._adb_server_port})...",
                     text_color=C_AMBER,
                 )
                 self._main_btn.configure(state="disabled")
@@ -2283,7 +2352,11 @@ class ScreendroidDesktopApp(ctk.CTk):
         self._wait_shutdown(time.monotonic() + 2.5)
 
     def _wait_shutdown(self, deadline: float):
-        if self._worker is not None and self._worker.is_alive() and time.monotonic() < deadline:
+        alive_threads = [
+            th for th in (self._worker, self._dev_scan_thread, self._adb_restart_thread)
+            if th is not None and th.is_alive()
+        ]
+        if alive_threads and time.monotonic() < deadline:
             try:
                 self.after(80, lambda: self._wait_shutdown(deadline))
                 return
@@ -2293,12 +2366,11 @@ class ScreendroidDesktopApp(ctk.CTk):
         if not self._adb_cleaned:
             self._adb_cleaned = True
             try:
-                if self._bound_adb is not None:
-                    b_adb, b_serial, b_port = self._bound_adb[:3]
-                    b_srv = self._bound_adb[3] if len(self._bound_adb) >= 4 else self._adb_server_port
-                    host.remove_adb_forward(b_port, serial=b_serial, adb_bin=b_adb, adb_server_port=b_srv)
-                    self._bound_adb = None
-                host.kill_adb_server(timeout=3.0, adb_server_port=self._adb_server_port)
+                host.cleanup_owned_processes(
+                    adb_server_port=self._adb_server_port,
+                    bound_adb=self._bound_adb,
+                )
+                self._bound_adb = None
             except Exception:
                 pass
         sys.stdout = self._orig_stdout
@@ -2438,6 +2510,17 @@ def _run_smoke_test(out_path: str) -> int:
     ch340_blocked = not host.is_safe_aoa_probe_candidate(0x1A86, 0x7523, 0)[0]
     aoa_filter_ok = esp_blocked and cp210x_blocked and ch340_blocked
     private_adb_ok = host.resolve_private_adb_port() != 5037 and ("--adb-port" in help_text)
+    adb_env = host.build_adb_env(5041)
+    adb_t_cmd = host.build_adb_cmd("adb", "devices", adb_server_port=5041, serial="SER", transport_id="7")
+    usb_pin_ok = (
+        "--usb-port" in help_text
+        and parsed_multi[1].get("usb_port") == "usb:1-2"
+        and adb_t_cmd[:4] == ["adb", "-P", "5041", "-t"]
+        and adb_t_cmd[4] == "7"
+        and adb_env.get("ADB_MDNS") == "0"
+        and adb_env.get("ADB_MDNS_AUTO_CONNECT") == ""
+        and host.format_usb_port_path(1, (3, 2)) == "usb:1-3.2"
+    )
     pystray_ok = (pystray is not None) if (is_frozen and sys.platform == "win32") else True
     stream_priority_ok = False
     try:
@@ -2457,6 +2540,7 @@ def _run_smoke_test(out_path: str) -> int:
         "has_preset_120": "--preset-120" in help_text,
         "has_serial_flag": "--serial" in help_text,
         "private_adb_ok": private_adb_ok,
+        "usb_pin_ok": usb_pin_ok,
         "aoa_filter_ok": aoa_filter_ok,
         "pystray_ok": pystray_ok,
         "stream_priority_ok": stream_priority_ok,

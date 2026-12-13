@@ -85,6 +85,12 @@ jobs:
           assert not h.is_safe_aoa_probe_candidate(0x10C4, 0xEA60, iface_classes=[0xFF])[0]
           assert h.is_safe_aoa_probe_candidate(0x18D1, 0x2D01, iface_classes=[0xFF])[0]
           assert h.is_safe_aoa_probe_candidate(0x04E8, 0x6860, iface_classes=[0xFF])[0]
+          assert devs[1].get("usb_port") == "usb:1-2"
+          assert h.format_usb_port_path(1, (3, 2)) == "usb:1-3.2"
+          assert h.build_adb_env(5041).get("ADB_MDNS") == "0"
+          assert h.build_adb_cmd("adb", "devices", adb_server_port=5041, transport_id="9")[:5] == ["adb", "-P", "5041", "-t", "9"]
+          assert h.parse_netstat_listening_pids("  TCP    127.0.0.1:5039  0.0.0.0:0  ESCUCHANDO  4321\n", 5039) == [4321]
+          assert h.parse_netstat_listening_pids("  TCP    127.0.0.1:5037  0.0.0.0:0  LISTENING   1111\n", 5037) == []
 
           env_path = os.environ.get("GITHUB_ENV")
           if env_path:
@@ -239,6 +245,7 @@ jobs:
             -or -not $smoke.latency_ok `
             -or -not $smoke.protocol_ok `
             -or -not $smoke.private_adb_ok `
+            -or -not $smoke.usb_pin_ok `
             -or -not $smoke.aoa_filter_ok `
             -or -not $smoke.pystray_ok `
             -or -not $smoke.stream_priority_ok `
